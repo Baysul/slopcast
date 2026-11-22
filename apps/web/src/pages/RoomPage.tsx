@@ -1,6 +1,6 @@
 import { isJsonObject, normalizeLivekitUrl, readFiniteNumber, readString } from '@slopcast/shared-types';
-import { ConnectionState, Room, RoomEvent, Track } from 'livekit-client';
-import type { DisconnectReason, RemoteTrack } from 'livekit-client';
+import { ConnectionState, Room, RoomEvent, SubscriptionError, Track } from 'livekit-client';
+import type { DisconnectReason, RemoteParticipant, RemoteTrack, RemoteTrackPublication } from 'livekit-client';
 import { AlertCircle, ArrowLeft, Check, Copy, RefreshCw } from 'lucide-react';
 import type React from 'react';
 import { useCallback, useEffect, useRef, useState } from 'react';
@@ -83,12 +83,14 @@ const logH264Sdp = (room: Room): void => {
   }
 };
 
-const collectExistingTracks = (room: Room): MediaStreamTrack[] => {
+// Every subscribed remote track that can still play. Ended tracks belong to a closed connection.
+const collectLiveTracks = (room: Room): MediaStreamTrack[] => {
   const tracks: MediaStreamTrack[] = [];
   for (const participant of room.remoteParticipants.values()) {
     for (const pub of participant.trackPublications.values()) {
-      if (pub.track?.mediaStreamTrack) {
-        tracks.push(pub.track.mediaStreamTrack);
+      const track = pub.track?.mediaStreamTrack;
+      if (track && track.readyState !== 'ended') {
+        tracks.push(track);
       }
     }
   }
@@ -101,18 +103,28 @@ const hasRemoteVideo = (room: Room): boolean =>
     [...participant.videoTrackPublications.values()].some((publication) => publication.track !== undefined),
   );
 
-const ensureManagedStream = (room: Room, managedStreamRef: React.RefObject<MediaStream | null>): MediaStream => {
-  if (managedStreamRef.current) {
-    return managedStreamRef.current;
+const hasSameTracks = (stream: MediaStream, tracks: readonly MediaStreamTrack[]): boolean => {
+  const current = stream.getTracks();
+  return current.length === tracks.length && tracks.every((track) => current.includes(track));
+};
+
+// Hands the player a new MediaStream whenever the set of remote tracks changes. Mutating one stream
+// In place is invisible to the player: script-side addTrack/removeTrack fires no events, and a
+// <video> whose stream went inactive (e.g. after a full reconnect) stays ended when tracks return.
+// Remote tracks are never stopped here; LiveKit reuses their transceivers for later publications.
+const syncManagedStream = (
+  room: Room,
+  managedStreamRef: React.RefObject<MediaStream | null>,
+  setMediaStream: (stream: MediaStream | null) => void,
+): void => {
+  const tracks = collectLiveTracks(room);
+  const current = managedStreamRef.current;
+  if (current && hasSameTracks(current, tracks)) {
+    return;
   }
-  const stream = new MediaStream();
-  for (const existing of collectExistingTracks(room)) {
-    if (existing.kind === 'audio') {
-      stream.addTrack(existing);
-    }
-  }
+  const stream = new MediaStream(tracks);
   managedStreamRef.current = stream;
-  return stream;
+  setMediaStream(stream);
 };
 
 const endStream = (
@@ -121,13 +133,7 @@ const endStream = (
   setConnectionStatus: (status: 'connecting' | 'live' | 'disconnected' | 'closed' | 'error') => void,
   setStatusText: (text: string) => void,
 ): void => {
-  if (managedStreamRef.current) {
-    const stream = managedStreamRef.current;
-    managedStreamRef.current = null;
-    for (const track of stream.getVideoTracks()) {
-      track.stop();
-    }
-  }
+  managedStreamRef.current = null;
   setMediaStream(null);
   setConnectionStatus('disconnected');
   setStatusText('Stream ended — waiting for presenter...');
@@ -140,20 +146,14 @@ const attachExistingTracks = (
   setConnectionStatus: (status: 'connecting' | 'live' | 'disconnected' | 'closed' | 'error') => void,
   setStatusText: (text: string) => void,
 ): void => {
-  const existingTracks = collectExistingTracks(room);
+  const existingTracks = collectLiveTracks(room);
   if (existingTracks.length === 0) {
     if (room.state === ConnectionState.Connected) {
       setStatusText('Connected — waiting for stream...');
     }
     return;
   }
-  managedStreamRef.current ??= new MediaStream();
-  for (const track of existingTracks) {
-    if (!managedStreamRef.current.getTracks().includes(track)) {
-      managedStreamRef.current.addTrack(track);
-    }
-  }
-  setMediaStream(managedStreamRef.current);
+  syncManagedStream(room, managedStreamRef, setMediaStream);
   if (existingTracks.some((track) => track.kind === 'video')) {
     setConnectionStatus('live');
     setStatusText('Live');
@@ -161,6 +161,28 @@ const attachExistingTracks = (
     setConnectionStatus('connecting');
     setStatusText('Connected — waiting for stream...');
   }
+};
+
+const codecName = (publication: RemoteTrackPublication): string =>
+  publication.mimeType?.replace(/^video\//iu, '').toUpperCase() ?? 'this';
+
+// A video publication whose codec this browser cannot receive. LiveKit never subscribes to it, so
+// Without this check the page would wait for the stream forever.
+const findUndecodableVideo = (room: Room): RemoteTrackPublication | undefined => {
+  const receiverCodecs =
+    RTCRtpReceiver.getCapabilities('video')?.codecs.map((codec) => codec.mimeType.toUpperCase()) ?? [];
+  return [...room.remoteParticipants.values()]
+    .flatMap((participant) => [...participant.videoTrackPublications.values()])
+    .find((publication) => {
+      if (publication.track) {
+        return false;
+      }
+      const mime = publication.mimeType?.toUpperCase();
+      if (mime === undefined || mime === '') {
+        return false;
+      }
+      return !receiverCodecs.some((receiverMime) => receiverMime.includes(mime.replace(/^VIDEO\//u, '')));
+    });
 };
 
 const firstVideoReceiver = (room: Room): RTCRtpReceiver | undefined => {
@@ -300,7 +322,9 @@ const evaluateStall = (
 };
 
 export const RoomPage: React.FC = () => {
-  const { roomId } = useParams<{ roomId: string }>();
+  const { roomId: roomParam } = useParams<{ roomId: string }>();
+  // Codes are lowercase; links typed on phones often arrive capitalized.
+  const roomId = roomParam?.trim().toLowerCase();
   const navigate = useNavigate();
 
   const [connectionStatus, setConnectionStatus] = useState<'connecting' | 'live' | 'disconnected' | 'closed' | 'error'>(
@@ -498,6 +522,24 @@ export const RoomPage: React.FC = () => {
     const room = new Room({ adaptiveStream: false });
     roomRef.current = room;
 
+    const reportUndecodableVideo = (publication: RemoteTrackPublication): void => {
+      const codec = codecName(publication);
+      resetDecoderStall();
+      setConnectionStatus('error');
+      setStatusText(`This browser cannot decode ${codec} video`);
+      setErrorMsg(
+        `The presenter is streaming ${codec}, which this browser does not support. ` +
+          'Ask them to switch to VP8 or H.264, or try another browser.',
+      );
+    };
+
+    const checkVideoCodecs = (): void => {
+      const unsupported = findUndecodableVideo(room);
+      if (unsupported) {
+        reportUndecodableVideo(unsupported);
+      }
+    };
+
     room.on(RoomEvent.TrackSubscribed, (track: RemoteTrack) => {
       if (isStale()) {
         return;
@@ -509,12 +551,10 @@ export const RoomPage: React.FC = () => {
       if (track.kind === Track.Kind.Video) {
         resetDecoderStall();
       }
-      const stream = ensureManagedStream(room, managedStreamRef);
-      if (!stream.getTracks().includes(track.mediaStreamTrack)) {
-        stream.addTrack(track.mediaStreamTrack);
-      }
-      setMediaStream(stream);
+      syncManagedStream(room, managedStreamRef, setMediaStream);
       if (track.kind === Track.Kind.Video) {
+        // Video arriving supersedes an earlier subscription failure or codec warning.
+        setErrorMsg(null);
         setConnectionStatus('live');
         setStatusText('Live');
         logH264Sdp(room);
@@ -528,16 +568,22 @@ export const RoomPage: React.FC = () => {
       if (isStale()) {
         return;
       }
+      // A departed audio track stays in the stream until the next change; it only plays silence.
       if (track.kind !== Track.Kind.Video) {
         return;
       }
       resetDecoderStall();
-      if (managedStreamRef.current) {
-        managedStreamRef.current.removeTrack(track.mediaStreamTrack);
-      }
       if (streamEndTimerRef.current !== null) {
         clearTimeout(streamEndTimerRef.current);
+        streamEndTimerRef.current = null;
       }
+      if (hasRemoteVideo(room)) {
+        // A replacement video (e.g. a source switch) is already subscribed: drop the old one now
+        // So the player does not keep showing the first, now-disabled, video track.
+        syncManagedStream(room, managedStreamRef, setMediaStream);
+        return;
+      }
+      // Keep the last frame briefly: a republish (new source, presenter rejoin) usually follows.
       streamEndTimerRef.current = setTimeout(() => {
         streamEndTimerRef.current = null;
         if (isStale()) {
@@ -553,13 +599,33 @@ export const RoomPage: React.FC = () => {
       }, STREAM_END_GRACE_MS);
     });
 
+    room.on(
+      RoomEvent.TrackSubscriptionFailed,
+      (trackSid: string, participant?: RemoteParticipant, reason?: SubscriptionError) => {
+        if (isStale()) {
+          return;
+        }
+        const publication = participant?.getTrackPublicationBySid(trackSid);
+        console.warn(`[Room] subscription to ${publication?.kind ?? 'track'} ${trackSid} failed`, reason);
+        if (publication?.kind !== Track.Kind.Video) {
+          return;
+        }
+        if (reason === SubscriptionError.SE_CODEC_UNSUPPORTED) {
+          reportUndecodableVideo(publication);
+          return;
+        }
+        setStatusText('Could not receive the stream');
+        setErrorMsg("The presenter's video could not be received. Retry to reconnect.");
+      },
+    );
+
     room.on(RoomEvent.ConnectionStateChanged, (state: ConnectionState) => {
       if (isStale()) {
         return;
       }
       switch (state) {
         case ConnectionState.Connected:
-          if (managedStreamRef.current && managedStreamRef.current.getVideoTracks().length > 0) {
+          if (hasRemoteVideo(room)) {
             setConnectionStatus('live');
             setStatusText('Live');
           } else {
@@ -603,31 +669,7 @@ export const RoomPage: React.FC = () => {
       if (isStale()) {
         return;
       }
-      const unsupported = [...room.remoteParticipants.values()]
-        .flatMap((p) => [...p.videoTrackPublications.values()])
-        .find((pub) => {
-          if (pub.track) {
-            return false;
-          }
-          const mime = pub.mimeType?.toUpperCase();
-          if (mime === undefined || mime === '') {
-            return false;
-          }
-          const receiverCodecs =
-            RTCRtpReceiver.getCapabilities('video')?.codecs.map((codec) => codec.mimeType.toUpperCase()) ?? [];
-          return !receiverCodecs.some((m) => m.includes(mime.replace(/^VIDEO\//u, '')));
-        });
-      if (!unsupported) {
-        return;
-      }
-      const codec = unsupported.mimeType?.replace(/^video\//iu, '').toUpperCase();
-      resetDecoderStall();
-      setConnectionStatus('error');
-      setStatusText(`This browser cannot decode ${codec} video`);
-      setErrorMsg(
-        `The presenter is streaming ${codec}, which this browser does not support. ` +
-          'Try Chrome or Edge with HEVC hardware support.',
-      );
+      checkVideoCodecs();
     });
 
     room.on(RoomEvent.ParticipantDisconnected, () => {
@@ -662,7 +704,7 @@ export const RoomPage: React.FC = () => {
         controller.abort();
       }, 15000);
       try {
-        const res = await fetch(`${baseUrl}/api/rooms/${roomId}/token`, {
+        const res = await fetch(`${baseUrl}/api/rooms/${encodeURIComponent(roomId)}/token`, {
           signal: controller.signal,
         });
         if (!res.ok) {
@@ -727,6 +769,8 @@ export const RoomPage: React.FC = () => {
         rejoinAttemptRef.current = 0;
         setErrorMsg(null);
         attachExistingTracks(room, managedStreamRef, setMediaStream, setConnectionStatus, setStatusText);
+        // TrackPublished only fires for tracks published after this page joined.
+        checkVideoCodecs();
       })
       .catch((err) => {
         if (isStale()) {
