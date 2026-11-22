@@ -443,7 +443,9 @@ export const initRoutes = (
       return;
     }
 
-    const identity = `spectator-${code}-${Date.now()}`;
+    // Two token requests in the same millisecond must not share an identity: LiveKit would
+    // kick the first spectator as a duplicate.
+    const identity = `spectator-${code}-${Date.now()}-${randomBytes(4).toString('hex')}`;
     const token = await spectatorToken(apiKey, apiSecret, code, identity);
     res.json({ identity, livekitUrl: livekitWsUrl, token });
   });
