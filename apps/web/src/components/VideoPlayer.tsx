@@ -42,11 +42,14 @@ interface VideoPlayerProps {
 
 const STATS_POLL_MS = 2000;
 const MAX_PRESENTATION_TRACE_FRAMES = 20_000;
+// Telemetry starts hidden on every visit. The toggle only lasts for this tab (reloads included).
 const TELEMETRY_VISIBILITY_STORAGE_KEY = 'slopcast:spectator-telemetry-visible';
 
 const readTelemetryVisibility = (): boolean => {
   try {
-    return window.localStorage.getItem(TELEMETRY_VISIBILITY_STORAGE_KEY) === 'true';
+    // Earlier versions kept the toggle in localStorage, so one opt-in turned it on for good.
+    window.localStorage.removeItem(TELEMETRY_VISIBILITY_STORAGE_KEY);
+    return window.sessionStorage.getItem(TELEMETRY_VISIBILITY_STORAGE_KEY) === 'true';
   } catch (error) {
     console.warn('[VideoPlayer] Could not read the telemetry preference:', error);
     return false;
@@ -55,7 +58,7 @@ const readTelemetryVisibility = (): boolean => {
 
 const saveTelemetryVisibility = (isVisible: boolean): void => {
   try {
-    window.localStorage.setItem(TELEMETRY_VISIBILITY_STORAGE_KEY, String(isVisible));
+    window.sessionStorage.setItem(TELEMETRY_VISIBILITY_STORAGE_KEY, String(isVisible));
   } catch (error) {
     console.warn('[VideoPlayer] Could not save the telemetry preference:', error);
   }
