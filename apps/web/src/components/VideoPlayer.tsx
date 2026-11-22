@@ -38,6 +38,7 @@ interface VideoPlayerProps {
   isFullscreen?: boolean;
   showControls?: boolean;
   onControlsActivity?: () => void;
+  onPausedChange?: (isPaused: boolean) => void;
 }
 
 const STATS_POLL_MS = 2000;
@@ -277,6 +278,7 @@ interface PlaybackControls {
   isMuted: boolean;
   volume: number;
   hasVideoTrack: boolean;
+  hasStarted: boolean;
   needsUserGesture: boolean;
   audioTrackCount: number;
   handleUserGesture: () => void;
@@ -314,6 +316,10 @@ const usePlaybackControls = (
     needsUserGesture: boolean;
     stream: MediaStream | null;
   } | null>(null);
+  // The stream that has actually rendered at least once. Until then, a paused element only means
+  // Playback has not started yet, not that the viewer paused it.
+  const [startedStream, setStartedStream] = useState<MediaStream | null>(null);
+  const hasStarted = mediaStream !== null && startedStream === mediaStream;
   // Playback and track state describe a specific stream. Reading it during render keeps a new
   // Stream from briefly showing the previous stream's state.
   const hasVideoTrack =
@@ -360,12 +366,17 @@ const usePlaybackControls = (
 
     video.srcObject = mediaStream;
 
+    const markStarted = (): void => {
+      setStartedStream(mediaStream);
+    };
+    video.addEventListener('playing', markStarted);
     void playWithMuteFallback(video).then((needsGesture) => {
       applyPlayResult(video, needsGesture, setIsPlaying, setIsMuted, setNeedsUserGesture, false);
     });
     mediaStream.addEventListener('addtrack', applyTracks);
     mediaStream.addEventListener('removetrack', applyTracks);
     return () => {
+      video.removeEventListener('playing', markStarted);
       mediaStream.removeEventListener('addtrack', applyTracks);
       mediaStream.removeEventListener('removetrack', applyTracks);
     };
@@ -511,6 +522,7 @@ const usePlaybackControls = (
     containerRef,
     handleUserGesture,
     handleVolumeChange,
+    hasStarted,
     hasVideoTrack,
     isMuted,
     isPlaying,
@@ -606,6 +618,78 @@ const formatReplayTime = (seconds: number): string => {
   const remainingSeconds = rounded % 60;
 
   return `${minutes}:${remainingSeconds.toString().padStart(2, '0')}`;
+};
+
+const PAUSE_CLOCK_MS = 1000;
+const MS_PER_SECOND = 1000;
+const PAUSED_TITLE_PREFIX = '⏸ Paused · ';
+
+// Shown for as long as the viewer has playback paused, independent of the auto-hiding controls, so
+// Someone coming back to the tab cannot mistake a frozen frame for the live stream.
+const PausedOverlay: React.FC<{
+  behindLiveSeconds: number | null;
+  isShareEnded: boolean;
+  onResume: () => void;
+  onGoLive: (() => void) | undefined;
+}> = ({ behindLiveSeconds, isShareEnded, onResume, onGoLive }) => {
+  // The overlay mounts when playback pauses and unmounts when it resumes.
+  const [pausedAt] = useState(() => Date.now());
+  const [now, setNow] = useState(pausedAt);
+  useEffect(() => {
+    const timer = setInterval(() => {
+      setNow(Date.now());
+    }, PAUSE_CLOCK_MS);
+    return () => {
+      clearInterval(timer);
+    };
+  }, []);
+
+  const pausedFor = formatReplayTime((now - pausedAt) / MS_PER_SECOND);
+  let detail = `Paused for ${pausedFor}. Resuming jumps back to live.`;
+  let resumeLabel = 'Resume live';
+  if (isShareEnded) {
+    detail = `Paused for ${pausedFor}.`;
+    resumeLabel = 'Resume';
+  } else if (behindLiveSeconds !== null) {
+    detail = `Paused for ${pausedFor} · ${formatReplayTime(behindLiveSeconds)} behind live`;
+    resumeLabel = 'Resume';
+  }
+
+  return (
+    <div
+      data-playback-paused="true"
+      className="pointer-events-none absolute inset-0 z-[15] flex items-center justify-center bg-black/55 p-6 ring-4 ring-inset ring-safelight/60"
+    >
+      <div className="pointer-events-auto flex max-w-sm flex-col items-center gap-4 rounded-2xl border border-white/10 bg-black/75 px-8 py-7 text-center shadow-2xl backdrop-blur-md">
+        <span
+          aria-hidden="true"
+          className="grid size-16 place-items-center rounded-full bg-safelight text-safelight-foreground"
+        >
+          <Pause className="size-8" />
+        </span>
+        <div>
+          <output className="block text-2xl font-semibold leading-tight tracking-tight text-white">Paused</output>
+          <p className="mt-1 text-sm leading-relaxed tabular-nums text-white/70">{detail}</p>
+        </div>
+        <div className="flex flex-wrap items-center justify-center gap-2">
+          <Button onClick={onResume} className="hover:bg-safelight-hover">
+            <Play />
+            <span>{resumeLabel}</span>
+          </Button>
+          {onGoLive && (
+            <Button
+              variant="outline"
+              onClick={onGoLive}
+              className="border-white/15 bg-transparent text-white/80 hover:bg-white/10 hover:text-white"
+            >
+              <Radio />
+              <span>Go live</span>
+            </Button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
 };
 
 const replayPositionLabel = (snapshot: ViewerReplaySnapshot, mediaTime: number): string => {
@@ -1134,6 +1218,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   isFullscreen: propIsFullscreen,
   showControls = true,
   onControlsActivity,
+  onPausedChange,
 }) => {
   const liveVideoRef = useRef<HTMLVideoElement | null>(null);
   const replayVideoRef = useRef<HTMLVideoElement | null>(null);
@@ -1146,6 +1231,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     isMuted,
     volume,
     hasVideoTrack,
+    hasStarted,
     needsUserGesture,
     audioTrackCount,
     handleUserGesture,
@@ -1168,6 +1254,38 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const showGesture = needsUserGesture && isLive && hasVideoTrack && !isShowingReplay;
   const showStall = decoderStalled && isLive && hasVideoTrack && !isShowingReplay;
   const visualizerStream = isLive && mediaStream && !isShowingReplay ? mediaStream : null;
+  // Paused by the viewer, as opposed to playback that has not started or needs a click to start.
+  const isPaused =
+    hasStarted && !isPlaying && !needsUserGesture && !showStall && ((isLive && hasVideoTrack) || isShowingReplay);
+  const { range: replayRange } = replay.snapshot;
+  let behindLiveSeconds: number | null = null;
+  if (isShowingReplay && replayRange) {
+    behindLiveSeconds = Math.max(0, replayRange.end - replay.snapshot.position);
+  }
+  const canGoLive = isShowingReplay && !replay.snapshot.isShareEnded;
+
+  useEffect(() => {
+    onPausedChange?.(isPaused);
+  }, [isPaused, onPausedChange]);
+
+  // The tab title is what a viewer sees first when they come back to the browser.
+  useEffect(() => {
+    if (!isPaused) {
+      return undefined;
+    }
+    const { title } = document;
+    document.title = `${PAUSED_TITLE_PREFIX}${title}`;
+    return () => {
+      document.title = title;
+    };
+  }, [isPaused]);
+
+  const goLiveFromPause = (): void => {
+    replay.goLive();
+    liveVideoRef.current?.play().catch((error) => {
+      console.warn('[VideoPlayer] Live playback could not resume:', error);
+    });
+  };
   const containerClass = fullBleed
     ? 'h-screen max-h-screen'
     : 'aspect-video rounded-2xl overflow-hidden border border-border';
@@ -1205,6 +1323,14 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         overlayClass={overlayControlsClass}
         announcement={replay.snapshot.announcement}
       />
+      {isPaused && (
+        <PausedOverlay
+          behindLiveSeconds={behindLiveSeconds}
+          isShareEnded={replay.snapshot.isShareEnded}
+          onResume={togglePlay}
+          onGoLive={canGoLive ? goLiveFromPause : undefined}
+        />
+      )}
 
       <MediaControls
         getStatsFn={getStatsFn}

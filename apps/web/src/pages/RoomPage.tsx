@@ -18,7 +18,7 @@ import {
   reconnectDelayMs,
 } from '../lib/reconnect';
 
-type StatusVariant = 'live' | 'disconnected' | 'info';
+type StatusVariant = 'live' | 'paused' | 'disconnected' | 'info';
 
 declare global {
   interface Window {
@@ -38,12 +38,16 @@ const diagnosticEnabled = (): boolean => new URLSearchParams(window.location.sea
 
 const StatusSignal: React.FC<{ variant: StatusVariant; children: React.ReactNode }> = ({ variant, children }) => {
   let dotClass = 'bg-muted-foreground/60';
+  let textClass = 'text-muted-foreground';
   if (variant === 'live') {
     dotClass = 'bg-safelight motion-safe:animate-pulse';
+    textClass = 'text-safelight';
+  } else if (variant === 'paused') {
+    dotClass = 'bg-white';
+    textClass = 'text-white';
   } else if (variant === 'info') {
     dotClass = 'bg-white/60';
   }
-  const textClass = variant === 'live' ? 'text-safelight' : 'text-muted-foreground';
 
   return (
     <span className="inline-flex items-center gap-2 text-xs font-medium uppercase tracking-widest leading-none min-w-0">
@@ -337,6 +341,7 @@ export const RoomPage: React.FC = () => {
   const [copied, setCopied] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [showControls, setShowControls] = useState(true);
+  const [isViewerPaused, setIsViewerPaused] = useState(false);
   const [decoderStalled, setDecoderStalled] = useState(false);
   const [stalledCodec, setStalledCodec] = useState<string | null>(null);
 
@@ -925,10 +930,18 @@ export const RoomPage: React.FC = () => {
     }
     return 'disconnected';
   };
-  const variant = statusVariant();
+  // A paused viewer is watching a frozen frame: never call that "Live", and keep the controls up.
+  const isPausedView = connectionStatus === 'live' && isViewerPaused;
+  let variant = statusVariant();
+  let statusLabel = statusText;
+  if (isPausedView) {
+    variant = 'paused';
+    statusLabel = 'Paused';
+  }
+  const areControlsVisible = showControls || isViewerPaused;
   const CopyIcon = copied ? Check : Copy;
 
-  const headerFadeClass = showControls ? 'opacity-100' : 'opacity-0 pointer-events-none';
+  const headerFadeClass = areControlsVisible ? 'opacity-100' : 'opacity-0 pointer-events-none';
 
   return (
     <div className="min-h-screen bg-background text-foreground relative">
@@ -943,8 +956,9 @@ export const RoomPage: React.FC = () => {
           decoderStalled={isDecoderStalled}
           stalledCodec={stalledCodecName}
           isFullscreen={isFullscreen}
-          showControls={showControls}
+          showControls={areControlsVisible}
           onControlsActivity={resetControlsIdleTimer}
+          onPausedChange={setIsViewerPaused}
         />
       </div>
 
@@ -968,7 +982,7 @@ export const RoomPage: React.FC = () => {
               aria-live="polite"
               className="inline-flex items-center min-w-0 max-w-[60vw] sm:max-w-[320px] shrink"
             >
-              <StatusSignal variant={variant}>{statusText}</StatusSignal>
+              <StatusSignal variant={variant}>{statusLabel}</StatusSignal>
             </output>
           </div>
           <button
