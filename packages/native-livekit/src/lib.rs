@@ -566,6 +566,12 @@ pub fn is_desktop_capture_active() -> bool {
     desktop_capture::is_active()
 }
 
+/// True once the running capture has delivered a frame, whether or not a preview is shown.
+#[must_use]
+pub fn has_desktop_capture_frame() -> bool {
+    desktop_capture::has_delivered_frame()
+}
+
 #[must_use]
 pub fn get_desktop_capture_stats() -> DesktopCaptureStats {
     desktop_capture::stats()
