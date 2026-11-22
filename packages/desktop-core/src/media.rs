@@ -205,6 +205,13 @@ pub fn unregister_callbacks() {
     *CAPTURE_ENDED.lock().unwrap_or_else(PoisonError::into_inner) = None;
 }
 
+/// Whether the current capture has produced a frame. Preview frames alone are not enough: they
+/// stop while the main window is hidden or not painting, but the capture keeps running.
+#[must_use]
+pub fn capture_has_frame() -> bool {
+    hub().frames_received() > 0 || native_livekit::has_desktop_capture_frame()
+}
+
 /// Requests preview frames scaled to fit `width`×`height` physical pixels.
 pub fn set_preview_viewport(width: u32, height: u32) {
     native_livekit::set_preview_viewport(width, height);

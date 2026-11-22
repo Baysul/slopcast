@@ -398,6 +398,17 @@ pub(crate) fn is_active() -> bool {
         .is_ok_and(|coordinator| coordinator.session.is_some())
 }
 
+/// Whether the running capture has converted at least one valid frame. Unlike preview frames,
+/// this does not depend on a visible preview, so it holds while the app window is hidden.
+pub(crate) fn has_delivered_frame() -> bool {
+    CAPTURE.lock().is_ok_and(|coordinator| {
+        coordinator
+            .session
+            .as_ref()
+            .is_some_and(|session| session.delivery.stats().last_width > 0)
+    })
+}
+
 pub(crate) fn stats() -> crate::DesktopCaptureStats {
     let Ok(coordinator) = CAPTURE.lock() else {
         return crate::DesktopCaptureStats::default();

@@ -988,7 +988,7 @@ impl Inner {
                 if stage == CaptureStage::Idle {
                     return;
                 }
-                if stage == CaptureStage::Previewing && media::hub().frames_received() == 0 {
+                if stage == CaptureStage::Previewing && !media::capture_has_frame() {
                     // The portal closed before delivering a frame: the picker was dismissed.
                     self.notice(
                         NoticeLevel::Info,
@@ -1861,7 +1861,7 @@ impl Inner {
                 if this.session() != session || !previewing {
                     return;
                 }
-                if !blocked && media::hub().frames_received() > 0 {
+                if !blocked && media::capture_has_frame() {
                     break;
                 }
                 tokio::time::sleep(AUTO_LIVE_POLL).await;
@@ -1894,8 +1894,8 @@ impl Inner {
     }
 
     async fn go_live(self: &Arc<Self>) {
-        let ready = self.read(|p| p.view.capture == CaptureStage::Previewing)
-            && media::hub().frames_received() > 0;
+        let ready =
+            self.read(|p| p.view.capture == CaptureStage::Previewing) && media::capture_has_frame();
         if ready {
             self.run_capture_action(CaptureOp::GoLive).await;
         }
