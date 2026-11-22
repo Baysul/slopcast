@@ -290,6 +290,9 @@ const fullscreenTarget = (container: HTMLDivElement | null, fullBleed: boolean):
   return container?.closest<HTMLElement>('.min-h-screen') ?? container ?? document.documentElement;
 };
 
+const hasPlayableVideo = (stream: MediaStream | null): boolean =>
+  stream?.getVideoTracks().some((track) => track.enabled && track.readyState === 'live') ?? false;
+
 const usePlaybackControls = (
   mediaStream: MediaStream | null,
   fullBleed: boolean | undefined,
@@ -311,9 +314,7 @@ const usePlaybackControls = (
   // Playback and track state describe a specific stream. Reading it during render keeps a new
   // Stream from briefly showing the previous stream's state.
   const hasVideoTrack =
-    trackSnapshot?.stream === mediaStream
-      ? trackSnapshot.hasVideoTrack
-      : (mediaStream?.getVideoTracks().at(0)?.enabled ?? false);
+    trackSnapshot?.stream === mediaStream ? trackSnapshot.hasVideoTrack : hasPlayableVideo(mediaStream);
   const playStateForStream = playSnapshot?.stream === mediaStream ? playSnapshot : null;
   const isPlaying = playStateForStream !== null && playStateForStream.isPlaying;
   const needsUserGesture = playStateForStream !== null && playStateForStream.needsUserGesture;
@@ -346,8 +347,7 @@ const usePlaybackControls = (
     }
 
     const applyTracks = (): void => {
-      const videoTracks = mediaStream?.getVideoTracks() ?? [];
-      setTrackSnapshot({ hasVideoTrack: videoTracks.at(0)?.enabled === true, stream: mediaStream });
+      setTrackSnapshot({ hasVideoTrack: hasPlayableVideo(mediaStream), stream: mediaStream });
     };
 
     if (!mediaStream) {

@@ -21,7 +21,7 @@ export const HomePage: React.FC = () => {
     e.preventDefault();
     setError('');
 
-    let code = roomInput.trim();
+    let code = roomInput.trim().toLowerCase();
     if (!code) {
       setError('Please enter a valid room code or link');
       return;
