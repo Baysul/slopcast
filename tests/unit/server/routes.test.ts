@@ -181,7 +181,7 @@ test('spectator token route mints a usable token for an active room', async () =
     assert.ok(identity !== undefined);
     assert.ok(livekitUrl !== undefined);
     assert.equal(token.split('.').length, 3);
-    assert.match(identity, new RegExp(`^spectator-${room.code}-\\d+$`, 'u'));
+    assert.match(identity, new RegExp(`^spectator-${room.code}-\\d+-[0-9a-f]{8}$`, 'u'));
     assert.equal(livekitUrl, 'ws://localhost:7880');
   } finally {
     await server.close();
