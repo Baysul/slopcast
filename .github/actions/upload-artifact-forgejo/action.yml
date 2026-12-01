@@ -1,0 +1,20 @@
+# Forgejo's artifact service only speaks the v3 protocol; v4 and later need
+# GitHub's. See upload-artifact-github for why this is a separate action.
+name: Upload artifact (Forgejo)
+description: Upload build outputs with the artifact action Forgejo supports.
+inputs:
+  name:
+    required: true
+  path:
+    required: true
+  retention-days:
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: actions/upload-artifact@v3
+      with:
+        name: ${{ inputs.name }}
+        path: ${{ inputs.path }}
+        if-no-files-found: error
+        retention-days: ${{ inputs.retention-days }}
