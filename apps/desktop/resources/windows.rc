@@ -1,6 +1,6 @@
 #include <windows.h>
+// No RT_MANIFEST: gpui embeds its own application manifest, and Windows allows only one.
 1 ICON "resources/icons/icon.ico"
-1 RT_MANIFEST "resources/windows.manifest"
 1 VERSIONINFO
 FILEVERSION 0,1,0,0
 PRODUCTVERSION 0,1,0,0
