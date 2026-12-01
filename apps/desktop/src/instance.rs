@@ -1,7 +1,7 @@
 //! Per-settings-directory instance ownership and second-launch activation.
 
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::Arc;
@@ -26,26 +26,24 @@ impl Instance {
         signals: async_channel::Sender<Signal>,
     ) -> Result<Option<Self>, String> {
         std::fs::create_dir_all(directory).map_err(|e| e.to_string())?;
-        let mut options = OpenOptions::new();
-        options.read(true).write(true).create(true).truncate(false);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut lock = options
+        // The port lives beside the lock, not in it: Windows locks are mandatory, so no other
+        // process can read a locked file.
+        let port_path = directory.join("desktop.port");
+        let lock = private_file()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
             .open(directory.join("desktop.lock"))
             .map_err(|e| e.to_string())?;
         if let Err(error) = lock.try_lock_exclusive() {
-            if error.kind() != std::io::ErrorKind::WouldBlock {
+            // Windows reports a held lock as ERROR_LOCK_VIOLATION rather than WouldBlock.
+            if error.raw_os_error() != fs2::lock_contended_error().raw_os_error() {
                 return Err(format!("Cannot lock the desktop session: {error}"));
             }
             for _ in 0..20 {
-                lock.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
-                let mut address = String::new();
-                lock.read_to_string(&mut address)
-                    .map_err(|e| e.to_string())?;
-                if let Ok(port) = address.trim().parse::<u16>()
+                if let Ok(address) = std::fs::read_to_string(&port_path)
+                    && let Ok(port) = address.trim().parse::<u16>()
                     && let Ok(mut stream) =
                         TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
                 {
@@ -62,9 +60,17 @@ impl Instance {
         let listener =
             TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).map_err(|e| e.to_string())?;
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-        lock.set_len(0).map_err(|e| e.to_string())?;
-        write!(lock, "{port}").map_err(|e| e.to_string())?;
-        lock.flush().map_err(|e| e.to_string())?;
+        // Renamed into place so a second launch never reads a half-written port.
+        let staged = directory.join("desktop.port.tmp");
+        let mut file = private_file()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&staged)
+            .map_err(|e| e.to_string())?;
+        write!(file, "{port}").map_err(|e| e.to_string())?;
+        drop(file);
+        std::fs::rename(&staged, &port_path).map_err(|e| e.to_string())?;
         let running = Arc::new(AtomicBool::new(true));
         let active = Arc::clone(&running);
         let thread = std::thread::Builder::new()
@@ -91,6 +97,19 @@ impl Instance {
             thread: Some(thread),
         }))
     }
+}
+
+#[cfg(unix)]
+fn private_file() -> OpenOptions {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut options = OpenOptions::new();
+    options.mode(0o600);
+    options
+}
+
+#[cfg(not(unix))]
+fn private_file() -> OpenOptions {
+    OpenOptions::new()
 }
 
 impl Drop for Instance {
