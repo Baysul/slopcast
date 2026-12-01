@@ -13,6 +13,7 @@ import {
 import type React from 'react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 
+import { playWithMuteFallback } from '../lib/autoplay';
 import { AudioVisualizer, unlockAudioContexts } from './AudioVisualizer';
 import { REPLAY_BLOCKED_MESSAGE } from './replay/replay-ownership';
 import { useViewerReplay } from './replay/use-viewer-replay';
@@ -169,21 +170,6 @@ const usePlaybackDiagnostics = (videoRef: React.RefObject<HTMLVideoElement | nul
       video.cancelVideoFrameCallback(callbackId);
     };
   }, [videoRef]);
-};
-
-const playWithMuteFallback = async (video: HTMLVideoElement): Promise<boolean> => {
-  try {
-    await video.play();
-    return false;
-  } catch {
-    video.muted = true;
-    try {
-      await video.play();
-      return true;
-    } catch {
-      return true;
-    }
-  }
 };
 
 const getOverlayClass = (showControls: boolean): string =>
@@ -348,6 +334,14 @@ const usePlaybackControls = (
     [mediaStream],
   );
   const audioTrackCount = mediaStream?.getAudioTracks().length ?? 0;
+  // True while the live video is muted only because the browser blocked autoplay with sound, as
+  // Opposed to the viewer muting it. Each new stream then tries again with sound, so the viewer
+  // Either hears it or gets the prompt, instead of silently inheriting the earlier block.
+  const autoMutedRef = useRef(false);
+  const replayModeRef = useRef(replay.snapshot.mode);
+  useEffect(() => {
+    replayModeRef.current = replay.snapshot.mode;
+  }, [replay.snapshot.mode]);
 
   useEffect(() => {
     const video = liveVideoRef.current;
@@ -370,12 +364,28 @@ const usePlaybackControls = (
       setStartedStream(mediaStream);
     };
     video.addEventListener('playing', markStarted);
+    // A newer stream may replace this one before play() settles; its result is then stale.
+    let isCurrent = true;
+    const retryWithSound = autoMutedRef.current && replayModeRef.current === 'live';
+    if (retryWithSound) {
+      video.muted = false;
+    }
     void playWithMuteFallback(video).then((needsGesture) => {
+      if (!isCurrent || needsGesture === null) {
+        return;
+      }
+      if (needsGesture) {
+        autoMutedRef.current = true;
+      } else if (retryWithSound) {
+        autoMutedRef.current = false;
+        setIsMuted(false);
+      }
       applyPlayResult(video, needsGesture, setIsPlaying, setIsMuted, setNeedsUserGesture, false);
     });
     mediaStream.addEventListener('addtrack', applyTracks);
     mediaStream.addEventListener('removetrack', applyTracks);
     return () => {
+      isCurrent = false;
       video.removeEventListener('playing', markStarted);
       mediaStream.removeEventListener('addtrack', applyTracks);
       mediaStream.removeEventListener('removetrack', applyTracks);
@@ -419,10 +429,14 @@ const usePlaybackControls = (
 
     video.muted = false;
     setIsMuted(false);
+    autoMutedRef.current = false;
 
     playWithMuteFallback(video)
       .then((needsGesture) => {
-        applyPlayResult(video, needsGesture, setIsPlaying, setIsMuted, setNeedsUserGesture, true);
+        if (needsGesture !== null) {
+          autoMutedRef.current = needsGesture;
+          applyPlayResult(video, needsGesture, setIsPlaying, setIsMuted, setNeedsUserGesture, true);
+        }
       })
       .catch((error) => {
         console.warn('[VideoPlayer] Play blocked after user gesture:', error);
@@ -479,6 +493,8 @@ const usePlaybackControls = (
 
   const toggleMute = () => {
     const nextMuted = !isMuted;
+    // From here on, muting is the viewer's choice.
+    autoMutedRef.current = false;
     const liveVideo = liveVideoRef.current;
     const replayVideo = replayVideoRef.current;
 
