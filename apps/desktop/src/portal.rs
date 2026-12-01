@@ -3,15 +3,66 @@
 use crate::services::Signal;
 use ashpd::desktop::global_shortcuts::{GlobalShortcuts, NewShortcut};
 use desktop_core::preferences::ACTIONS;
-use desktop_core::shortcuts::{ShortcutReport, portal_trigger};
+use desktop_core::shortcuts::{Chord, ShortcutReport, portal_trigger};
 use futures_util::StreamExt;
 use std::collections::BTreeMap;
 
-pub async fn run(
+/// Controls one portal shortcut session from the UI thread.
+pub struct Handle {
+    cancel: tokio::sync::oneshot::Sender<()>,
+    configure: tokio::sync::mpsc::UnboundedSender<()>,
+}
+
+impl Handle {
+    /// Asks the desktop to show its editor for this session's shortcuts.
+    pub fn configure(&self) {
+        let _ = self.configure.send(());
+    }
+
+    pub fn close(self) {
+        let _ = self.cancel.send(());
+    }
+}
+
+/// Starts a portal shortcut session and returns its handle.
+pub fn spawn(
+    runtime: &tokio::runtime::Handle,
+    generation: u64,
+    bindings: BTreeMap<String, String>,
+    signals: async_channel::Sender<Signal>,
+) -> Handle {
+    let (cancel, cancelled) = tokio::sync::oneshot::channel();
+    let (configure, configure_requests) = tokio::sync::mpsc::unbounded_channel();
+    runtime.spawn(run(
+        generation,
+        bindings,
+        signals,
+        cancelled,
+        configure_requests,
+    ));
+    Handle { cancel, configure }
+}
+
+/// Whether the desktop bound every requested chord. KDE keeps keys saved on first registration.
+fn honored(requested: &BTreeMap<String, String>, active: &BTreeMap<String, String>) -> bool {
+    requested
+        .iter()
+        .filter(|(_, chord)| !chord.is_empty())
+        .all(|(id, chord)| {
+            let wanted = Chord::parse(chord).ok();
+            let bound = active
+                .get(id)
+                .and_then(|trigger| Chord::parse(trigger).ok());
+            wanted.is_some() && wanted == bound
+        })
+}
+
+async fn run(
     generation: u64,
     bindings: BTreeMap<String, String>,
     signals: async_channel::Sender<Signal>,
     mut cancelled: tokio::sync::oneshot::Receiver<()>,
+    mut configure: tokio::sync::mpsc::UnboundedReceiver<()>,
 ) {
     let result = connect().await;
     let (proxy, session) = match result {
@@ -58,11 +109,16 @@ pub async fn run(
                 .map(|s| (s.id().to_string(), s.trigger_description().to_string()))
                 .collect()
         };
+        let status = if honored(&bindings, &active) {
+            "Global shortcuts approved by your desktop."
+        } else {
+            "Your desktop kept its saved keys for Slopcast."
+        };
         let mut report = ShortcutReport {
             backend: "portal".into(),
-            status: "Global shortcuts approved by your desktop.".into(),
+            status: status.into(),
             bindings: active,
-            can_configure: false,
+            can_configure: proxy.version() >= 2,
         };
         signals
             .send(Signal::ShortcutsBound(generation, bindings, report.clone()))
@@ -82,11 +138,17 @@ pub async fn run(
                 event = changed.next() => match event {
                     Some(event) if event.session_handle().as_str() == path => {
                         report.bindings = event.shortcuts().iter().map(|s|(s.id().to_string(),s.trigger_description().to_string())).collect();
+                        report.status = "Global shortcuts updated by your desktop.".into();
                         let _ = signals.send(Signal::ShortcutStatus(generation, report.clone())).await;
                     }
                     Some(_) => {},
                     None => break,
                 },
+                Some(()) = configure.recv() => {
+                    if let Err(error) = proxy.configure_shortcuts(&session, None, Default::default()).await {
+                        let _ = signals.send(Signal::Error(format!("Cannot open your desktop's shortcut settings: {error}"))).await;
+                    }
+                }
                 _ = closed.next() => return Err("The desktop shortcut session closed. Retry in Settings.".into()),
             }
         }
@@ -144,4 +206,32 @@ async fn connect() -> Result<(GlobalShortcuts, ashpd::desktop::Session<GlobalSho
         .await
         .map_err(|e| e.to_string())?;
     Ok((proxy, session))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::honored;
+    use std::collections::BTreeMap;
+
+    fn map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).into(), (*v).into()))
+            .collect()
+    }
+
+    #[test]
+    fn compares_requested_chords_with_desktop_triggers() {
+        let requested = map(&[("start-share", "Control+Shift+KeyS"), ("stop-share", "")]);
+        assert!(honored(
+            &requested,
+            &map(&[("start-share", "Ctrl+Shift+S")])
+        ));
+        // KDE keeps the keys it saved on first registration.
+        assert!(!honored(
+            &requested,
+            &map(&[("start-share", "Ctrl+Shift+F7")])
+        ));
+        assert!(!honored(&requested, &map(&[])));
+    }
 }
