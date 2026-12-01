@@ -493,7 +493,83 @@ impl SettingsView {
             .into_any_element()
     }
 
+    /// On Wayland the desktop owns the keys, so show what it bound.
+    fn desktop_shortcuts(&self, cx: &mut Context<Self>) -> AnyElement {
+        let report = &self.view.shortcuts;
+        let mut block = section("Global keyboard shortcuts", cx)
+            .child(ui::body("Use these even when Slopcast is not focused. Start opens a preview; press it again once the frame is ready to go live. Stop ends capture immediately, leaving your room open.", cx))
+            .child(ui::body("Your desktop sets these keys.", cx))
+            .child(ui::body(report.status.clone(), cx));
+        for (id, description, _) in ACTIONS {
+            let active = report
+                .bindings
+                .get(id)
+                .filter(|trigger| !trigger.is_empty())
+                .map_or_else(
+                    || "Not assigned".to_string(),
+                    |trigger| desktop_core::shortcuts::display_chord(trigger).replace('+', " + "),
+                );
+            block = block.child(
+                div()
+                    .py_4()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(label(description))
+                    .child(
+                        div()
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .font_family("JetBrains Mono")
+                            .text_xs()
+                            .child(active),
+                    ),
+            );
+        }
+        let mut actions = div().flex().gap_2();
+        if report.can_configure {
+            actions = actions.child(
+                button("configure-shortcuts", "Change in system settings").on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.owner
+                            .update(cx, |app, _| app.configure_desktop_shortcuts());
+                    },
+                )),
+            );
+        }
+        block
+            .child(
+                actions.child(button("retry-shortcuts", "Retry registration").on_click(
+                    cx.listener(|this, _, _, cx| {
+                        let bindings = this.view.preferences.shortcuts.clone();
+                        this.owner
+                            .update(cx, |app, cx| app.request_shortcuts(bindings, cx));
+                    }),
+                )),
+            )
+            .child(label("Toggle stream telemetry (in the main window)"))
+            .child(Input::new(&self.telemetry))
+            .child(
+                button("save-telemetry-key", "Apply telemetry shortcut").on_click(cx.listener(
+                    |this, _, _, cx| {
+                        let chord = this.telemetry.read(cx).value().to_string();
+                        this.save(cx, |p| p.save_telemetry_shortcut(Some(chord)));
+                    },
+                )),
+            )
+            .into_any_element()
+    }
+
     fn keyboard(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.view.shortcuts.backend == "portal" {
+            return self.desktop_shortcuts(cx);
+        }
         let mut block =
             section("Global keyboard shortcuts", cx)
                 .child(ui::body("Use these even when Slopcast is not focused. Start opens a preview; press it again once the frame is ready to go live. Stop ends capture immediately, leaving your room open.", cx))

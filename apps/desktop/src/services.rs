@@ -32,9 +32,9 @@ pub struct Services {
     generation: u64,
     actions: Arc<Mutex<BTreeMap<u32, DesktopAction>>>,
     #[cfg(target_os = "linux")]
-    portal: Option<tokio::sync::oneshot::Sender<()>>,
+    portal: Option<crate::portal::Handle>,
     #[cfg(target_os = "linux")]
-    pending_portal: Option<tokio::sync::oneshot::Sender<()>>,
+    pending_portal: Option<crate::portal::Handle>,
     #[cfg(target_os = "linux")]
     tray: tokio::task::JoinHandle<()>,
     #[cfg(target_os = "windows")]
@@ -135,14 +135,14 @@ impl Services {
         let generation = self.generation;
         #[cfg(target_os = "linux")]
         if self.wayland {
-            if let Some(cancel) = self.pending_portal.take() {
-                let _ = cancel.send(());
+            if let Some(pending) = self.pending_portal.take() {
+                pending.close();
             }
-            let (cancel, cancelled) = tokio::sync::oneshot::channel();
-            self.pending_portal = Some(cancel);
-            let signals = self.signals.clone();
-            self.runtime.spawn(crate::portal::run(
-                generation, requested, signals, cancelled,
+            self.pending_portal = Some(crate::portal::spawn(
+                &self.runtime,
+                generation,
+                requested,
+                self.signals.clone(),
             ));
             return;
         }
@@ -184,15 +184,23 @@ impl Services {
         if let Some(next) = self.pending_portal.take()
             && let Some(previous) = self.portal.replace(next)
         {
-            let _ = previous.send(());
+            previous.close();
+        }
+    }
+
+    /// Opens the desktop's own editor for the registered shortcuts (GlobalShortcuts portal v2).
+    pub fn configure_desktop_shortcuts(&self) {
+        #[cfg(target_os = "linux")]
+        if let Some(session) = self.portal.as_ref().or(self.pending_portal.as_ref()) {
+            session.configure();
         }
     }
 
     pub fn rollback_shortcuts(&mut self, previous: &BTreeMap<String, String>) {
         #[cfg(target_os = "linux")]
         if self.wayland {
-            if let Some(cancel) = self.pending_portal.take() {
-                let _ = cancel.send(());
+            if let Some(pending) = self.pending_portal.take() {
+                pending.close();
             }
             return;
         }
@@ -261,11 +269,11 @@ impl Drop for Services {
     fn drop(&mut self) {
         #[cfg(target_os = "linux")]
         {
-            if let Some(cancel) = self.portal.take() {
-                let _ = cancel.send(());
+            if let Some(session) = self.portal.take() {
+                session.close();
             }
-            if let Some(cancel) = self.pending_portal.take() {
-                let _ = cancel.send(());
+            if let Some(pending) = self.pending_portal.take() {
+                pending.close();
             }
             self.tray.abort();
         }

@@ -434,6 +434,12 @@ impl PresenterApp {
         }
     }
 
+    pub(super) fn configure_desktop_shortcuts(&mut self) {
+        if let Some(services) = &self.services {
+            services.configure_desktop_shortcuts();
+        }
+    }
+
     pub(super) fn show_error(&mut self, message: String, cx: &mut Context<Self>) {
         self.handle_event(
             Event::Notice(Notice {
