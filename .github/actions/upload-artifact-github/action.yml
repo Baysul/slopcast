@@ -1,0 +1,21 @@
+# GitHub fails any job that loads upload-artifact older than v4, even in a
+# skipped step, so each platform's version lives in its own local action. The
+# runner only loads a local action when its step runs.
+name: Upload artifact (GitHub)
+description: Upload build outputs with the artifact action GitHub supports.
+inputs:
+  name:
+    required: true
+  path:
+    required: true
+  retention-days:
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: actions/upload-artifact@v7
+      with:
+        name: ${{ inputs.name }}
+        path: ${{ inputs.path }}
+        if-no-files-found: error
+        retention-days: ${{ inputs.retention-days }}
