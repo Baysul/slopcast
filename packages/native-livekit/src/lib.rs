@@ -1189,8 +1189,8 @@ mod tests {
             assert!(!codec.hardware, "{} must be software", codec.codec);
         }
         for codec in &codecs {
-            assert!(!codec.label.is_empty());
-            assert!(!codec.codec.is_empty());
+            assert_ne!(codec.label, "");
+            assert_ne!(codec.codec, "");
             assert!(
                 !codec.label.contains('('),
                 "{} label: {}",
@@ -1250,7 +1250,7 @@ mod tests {
         let mut buffer = VecDeque::from(vec![1i16, 2, 3]);
         let mut chunks = Vec::new();
         drain_pcm_chunks(&mut buffer, 960, &mut chunks);
-        assert!(chunks.is_empty());
+        assert_eq!(chunks, Vec::<Vec<i16>>::new());
         assert_eq!(buffer.len(), 3);
     }
 
