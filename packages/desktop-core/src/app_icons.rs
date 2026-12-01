@@ -4,7 +4,7 @@
 //! would: match the process (executable, name, Steam app id) to a `.desktop` entry, take its
 //! `Icon=`, and look that name up in the current icon theme. Results are cached per process.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use crate::audio::AudioApp;
@@ -25,9 +25,10 @@ pub fn resolve(app: &AudioApp) -> Option<Arc<Path>> {
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use super::{Arc, AudioApp, Path, PathBuf};
+    use super::{Arc, AudioApp, Path};
     use std::collections::HashMap;
     use std::fs;
+    use std::path::PathBuf;
     use std::sync::{Mutex, OnceLock, PoisonError};
     use std::time::{Duration, Instant};
 
