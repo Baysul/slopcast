@@ -14,8 +14,8 @@ jobs:
       contents: read
       packages: write
     env:
-      # Forgejo's container registry. The automatic token cannot push packages,
-      # so REGISTRY_TOKEN is an access token with the write:package scope.
+      # Images are published to Forgejo only. These workflows also run on the
+      # GitHub mirror, where the images are built to check them but not pushed.
       REGISTRY: forge.cunny.cat
     strategy:
       fail-fast: false
@@ -56,7 +56,10 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}
             type=raw,value=latest,enable=${{ github.ref_type == 'tag' }}
 
+      # Forgejo's automatic token cannot push packages, so REGISTRY_TOKEN is an
+      # access token with the write:package scope.
       - name: Login to Forgejo Container Registry
+        if: github.server_url != 'https://github.com'
         uses: docker/login-action@v4
         with:
           registry: ${{ env.REGISTRY }}
@@ -69,7 +72,7 @@ jobs:
           context: .
           file: apps/${{ matrix.target }}/Dockerfile
           platforms: linux/amd64,linux/arm64
-          push: true
+          push: ${{ github.server_url != 'https://github.com' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
@@ -77,7 +80,8 @@ jobs:
 
   build-linux:
     if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || startsWith(inputs.target, 'linux')
-    runs-on: ${{ format('ubuntu-24.04-{0}', matrix.arch) }}
+    # GitHub's hosted runners and the Forgejo workers use different labels.
+    runs-on: ${{ github.server_url == 'https://github.com' && (matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04') || format('ubuntu-24.04-{0}', matrix.arch) }}
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
@@ -164,14 +168,23 @@ jobs:
             *) bundles=deb,appimage,tar ;;
           esac
           bash scripts/package-desktop.sh --bundles "$bundles"
-      - uses: actions/upload-artifact@v3
+      - if: github.server_url == 'https://github.com'
+        uses: ./.github/actions/upload-artifact-github
         with:
           name: desktop-linux-${{ matrix.arch }}
           path: |
             target/release/bundle/deb/*.deb
             target/release/bundle/appimage/*.AppImage
             target/release/bundle/*.tar.gz
-          if-no-files-found: error
+          retention-days: 7
+      - if: github.server_url != 'https://github.com'
+        uses: ./.github/actions/upload-artifact-forgejo
+        with:
+          name: desktop-linux-${{ matrix.arch }}
+          path: |
+            target/release/bundle/deb/*.deb
+            target/release/bundle/appimage/*.AppImage
+            target/release/bundle/*.tar.gz
           retention-days: 7
 
   build-windows:
@@ -218,17 +231,52 @@ jobs:
           'C:\Program Files (x86)\NSIS' | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
       - name: Build Windows installer
         run: bash scripts/package-desktop.sh --target x86_64-pc-windows-msvc --bundles nsis
-      - uses: actions/upload-artifact@v3
+      - if: github.server_url == 'https://github.com'
+        uses: ./.github/actions/upload-artifact-github
         with:
           name: desktop-win-amd64
           path: target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
-          if-no-files-found: error
           retention-days: 7
+      - if: github.server_url != 'https://github.com'
+        uses: ./.github/actions/upload-artifact-forgejo
+        with:
+          name: desktop-win-amd64
+          path: target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
+          retention-days: 7
+
+  create-release-github:
+    needs: [build-docker, build-linux, build-windows]
+    runs-on: ubuntu-24.04
+    if: github.server_url == 'https://github.com' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+
+    steps:
+      # Without a name, every artifact lands in its own directory.
+      - uses: actions/download-artifact@v8
+        with:
+          path: release-artifacts
+
+      # Reuses the tag's release if one exists and replaces same-named assets.
+      - name: Create Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          mapfile -d '' files < <(find release-artifacts -type f -print0)
+          if (( ${#files[@]} == 0 )); then
+            echo '::error::No release assets were downloaded'
+            exit 1
+          fi
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --verify-tag --title "$TAG" --notes ''
+          gh release upload "$TAG" "${files[@]}" --clobber
 
   create-release:
     needs: [build-docker, build-linux, build-windows]
     runs-on: ubuntu-24.04
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: github.server_url != 'https://github.com' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: write
 
