@@ -40,7 +40,7 @@ Settings use the original General, Appearance, Stream and Shortcuts tabs in a na
 
 Linux tray support uses the StatusNotifier/D-Bus protocol; it requires a desktop tray host (or the appropriate shell extension). Windows uses a native icon/menu. A successful tray registration permits closing the main window while the presenter continues. If the tray is unavailable or disabled, closing requests the ordinary quit confirmation. Losing the tray while the main window is closed reopens the window.
 
-Wayland global shortcuts use the GlobalShortcuts portal under `org.slopcast.Slopcast`. The desktop can ask for approval, alter the requested bindings or reject registration. X11 and Windows use native global shortcuts. Registration failures are visible in Settings and can be retried. `Ctrl+,` opens Settings; the saved telemetry shortcut toggles the stream panel. Escape dismisses confirmations and the source picker.
+On Wayland, shortcuts are registered at launch through the GlobalShortcuts portal (`org.slopcast.Slopcast`). The desktop decides the final keys, so Settings shows them and links to the desktop's shortcut editor. X11 and Windows use native global shortcuts. Registration failures are visible in Settings and can be retried. `Ctrl+,` opens Settings; the saved telemetry shortcut toggles the stream panel. Escape dismisses confirmations and the source picker.
 
 Logs are mirrored to stderr and saved under the platform's local data directory, `slopcast/logs/app.log`. The previous log is rotated to `app.log.1` on startup when it exceeds 5 MB.
 
