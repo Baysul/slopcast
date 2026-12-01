@@ -252,9 +252,11 @@ jobs:
       contents: write
 
     steps:
-      # Without a name, every artifact lands in its own directory.
+      # Each artifact lands in its own directory. The pattern skips the build
+      # records docker/build-push-action uploads as artifacts too.
       - uses: actions/download-artifact@v8
         with:
+          pattern: desktop-*
           path: release-artifacts
 
       # Reuses the tag's release if one exists and replaces same-named assets.
