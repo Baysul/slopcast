@@ -17,6 +17,7 @@ import {
   isRoomGone,
   reconnectDelayMs,
 } from '../lib/reconnect';
+import { collectLiveTracks, hasPresenter, hasRemoteVideo, isPresenter } from '../lib/remote-tracks';
 
 type StatusVariant = 'live' | 'paused' | 'disconnected' | 'info';
 
@@ -87,26 +88,6 @@ const logH264Sdp = (room: Room): void => {
   }
 };
 
-// Every subscribed remote track that can still play. Ended tracks belong to a closed connection.
-const collectLiveTracks = (room: Room): MediaStreamTrack[] => {
-  const tracks: MediaStreamTrack[] = [];
-  for (const participant of room.remoteParticipants.values()) {
-    for (const pub of participant.trackPublications.values()) {
-      const track = pub.track?.mediaStreamTrack;
-      if (track && track.readyState !== 'ended') {
-        tracks.push(track);
-      }
-    }
-  }
-  return tracks;
-};
-
-// Audio persists for the room lifetime; a live video publication means the presenter is sharing.
-const hasRemoteVideo = (room: Room): boolean =>
-  [...room.remoteParticipants.values()].some((participant) =>
-    [...participant.videoTrackPublications.values()].some((publication) => publication.track !== undefined),
-  );
-
 const hasSameTracks = (stream: MediaStream, tracks: readonly MediaStreamTrack[]): boolean => {
   const current = stream.getTracks();
   return current.length === tracks.length && tracks.every((track) => current.includes(track));
@@ -116,14 +97,17 @@ const hasSameTracks = (stream: MediaStream, tracks: readonly MediaStreamTrack[])
 // In place is invisible to the player: script-side addTrack/removeTrack fires no events, and a
 // <video> whose stream went inactive (e.g. after a full reconnect) stays ended when tracks return.
 // Remote tracks are never stopped here; LiveKit reuses their transceivers for later publications.
+// `fresh` forces a new stream even for the same tracks: a quick republish can hand back the same,
+// Re-enabled track object, and the player must still re-attach and restart playback.
 const syncManagedStream = (
   room: Room,
   managedStreamRef: React.RefObject<MediaStream | null>,
   setMediaStream: (stream: MediaStream | null) => void,
+  { departing, fresh = false }: { departing?: MediaStreamTrack; fresh?: boolean } = {},
 ): void => {
-  const tracks = collectLiveTracks(room);
+  const tracks = collectLiveTracks(room, departing);
   const current = managedStreamRef.current;
-  if (current && hasSameTracks(current, tracks)) {
+  if (!fresh && current && hasSameTracks(current, tracks)) {
     return;
   }
   const stream = new MediaStream(tracks);
@@ -153,6 +137,7 @@ const attachExistingTracks = (
   const existingTracks = collectLiveTracks(room);
   if (existingTracks.length === 0) {
     if (room.state === ConnectionState.Connected) {
+      setConnectionStatus('connecting');
       setStatusText('Connected — waiting for stream...');
     }
     return;
@@ -512,12 +497,9 @@ export const RoomPage: React.FC = () => {
       streamEndTimerRef.current = null;
     }
 
-    if (managedStreamRef.current) {
-      managedStreamRef.current.getTracks().forEach((t) => {
-        t.stop();
-      });
-      managedStreamRef.current = null;
-    }
+    // Disconnecting the old room ends its tracks; stopping them here would only cut the player
+    // Off before the new connection is ready.
+    managedStreamRef.current = null;
     if (roomRef.current) {
       roomRef.current.removeAllListeners();
       void roomRef.current.disconnect();
@@ -556,8 +538,9 @@ export const RoomPage: React.FC = () => {
       if (track.kind === Track.Kind.Video) {
         resetDecoderStall();
       }
-      syncManagedStream(room, managedStreamRef, setMediaStream);
-      if (track.kind === Track.Kind.Video) {
+      const isVideo = track.kind === Track.Kind.Video;
+      syncManagedStream(room, managedStreamRef, setMediaStream, { fresh: isVideo });
+      if (isVideo) {
         // Video arriving supersedes an earlier subscription failure or codec warning.
         setErrorMsg(null);
         setConnectionStatus('live');
@@ -566,6 +549,8 @@ export const RoomPage: React.FC = () => {
       } else if (!hasRemoteVideo(room)) {
         setConnectionStatus('connecting');
         setStatusText('Connected — waiting for stream...');
+        // Audio arriving must not hide that the presenter's video cannot be decoded here.
+        checkVideoCodecs();
       }
     });
 
@@ -582,13 +567,20 @@ export const RoomPage: React.FC = () => {
         clearTimeout(streamEndTimerRef.current);
         streamEndTimerRef.current = null;
       }
-      if (hasRemoteVideo(room)) {
+      // The departing track is still attached to its publication while this event runs.
+      const departing = track.mediaStreamTrack;
+      if (hasRemoteVideo(room, departing)) {
         // A replacement video (e.g. a source switch) is already subscribed: drop the old one now
         // So the player does not keep showing the first, now-disabled, video track.
-        syncManagedStream(room, managedStreamRef, setMediaStream);
+        syncManagedStream(room, managedStreamRef, setMediaStream, { departing });
         return;
       }
-      // Keep the last frame briefly: a republish (new source, presenter rejoin) usually follows.
+      // LiveKit disables the departing track, which shows black rather than a last frame, so the
+      // Player drops it now. A republish (new source, settings change) usually follows quickly;
+      // Only call the stream ended if none arrives within the grace period.
+      syncManagedStream(room, managedStreamRef, setMediaStream, { departing });
+      setConnectionStatus('connecting');
+      setStatusText('Waiting for the presenter...');
       streamEndTimerRef.current = setTimeout(() => {
         streamEndTimerRef.current = null;
         if (isStale()) {
@@ -597,7 +589,8 @@ export const RoomPage: React.FC = () => {
         if (hasRemoteVideo(room)) {
           return;
         }
-        if (room.remoteParticipants.size === 0) {
+        // The ParticipantDisconnected handler reports a presenter who left the room.
+        if (!hasPresenter(room)) {
           return;
         }
         endStream(managedStreamRef, setMediaStream, setConnectionStatus, setStatusText);
@@ -633,8 +626,10 @@ export const RoomPage: React.FC = () => {
           if (hasRemoteVideo(room)) {
             setConnectionStatus('live');
             setStatusText('Live');
-          } else {
+          } else if (hasPresenter(room)) {
+            setConnectionStatus('connecting');
             setStatusText('Connected — waiting for stream...');
+            checkVideoCodecs();
           }
           break;
         case ConnectionState.Reconnecting:
@@ -677,17 +672,26 @@ export const RoomPage: React.FC = () => {
       checkVideoCodecs();
     });
 
-    room.on(RoomEvent.ParticipantDisconnected, () => {
+    room.on(RoomEvent.ParticipantDisconnected, (participant: RemoteParticipant) => {
       if (isStale()) {
         return;
       }
-      // The presenter app rejoins on its own after network trouble; the server ends the room
-      // (and this page) if they do not come back within its grace period.
-      if (room.remoteParticipants.size === 0) {
-        resetDecoderStall();
-        setConnectionStatus('disconnected');
-        setStatusText('Presenter disconnected — waiting for them to reconnect...');
+      // Other spectators come and go too; only the presenter leaving changes the view.
+      if (!isPresenter(participant) || hasPresenter(room)) {
+        return;
       }
+      // The presenter app rejoins on its own after network trouble; the server ends the room
+      // (and this page) if they do not come back within its grace period. Their tracks are gone,
+      // So the player lets go of them instead of showing a frozen, paused-looking stream.
+      if (streamEndTimerRef.current !== null) {
+        clearTimeout(streamEndTimerRef.current);
+        streamEndTimerRef.current = null;
+      }
+      resetDecoderStall();
+      managedStreamRef.current = null;
+      setMediaStream(null);
+      setConnectionStatus('disconnected');
+      setStatusText('Presenter disconnected — waiting for them to reconnect...');
     });
 
     // Older deployments may still inject the legacy global.
@@ -829,12 +833,7 @@ export const RoomPage: React.FC = () => {
         clearTimeout(streamEndTimerRef.current);
         streamEndTimerRef.current = null;
       }
-      if (managedStreamRef.current) {
-        managedStreamRef.current.getTracks().forEach((t) => {
-          t.stop();
-        });
-        managedStreamRef.current = null;
-      }
+      managedStreamRef.current = null;
       if (roomRef.current) {
         roomRef.current.removeAllListeners();
         void roomRef.current.disconnect();
