@@ -32,6 +32,8 @@ const parseResolution = (value: string): ResolutionPreset => {
 const passFps = Number(process.env.E2E_FPS ?? 60);
 const passBitrate = Number(process.env.E2E_BITRATE_LIMIT ?? 20_000_000);
 const passResolution = parseResolution(process.env.E2E_RESOLUTION ?? '1080p');
+// E2E_BROWSER=firefox watches in Firefox instead of Chromium.
+const spectatorBrowser = process.env.E2E_BROWSER === 'firefox' ? 'Firefox' : 'Chromium';
 
 const passBitrateFor = (codec: string): number => (codec === 'av1' ? 8_000_000 : passBitrate);
 
@@ -994,19 +996,22 @@ const runSpectatorPhase = async (
   codec: string,
   captureMode: string,
 ): Promise<Browser> => {
-  log('TEST', '=== Step 3: Spectator Automation (Chromium) ===');
+  log('TEST', `=== Step 3: Spectator Automation (${spectatorBrowser}) ===`);
 
-  const { chromium } = await import('playwright');
+  const { chromium, firefox } = await import('playwright');
 
-  const browser = await chromium.launch({
-    args: [
-      '--use-fake-ui-for-media-stream',
-      '--use-fake-device-for-media-stream',
-      '--autoplay-policy=no-user-gesture-required',
-      '--no-sandbox',
-      '--disable-setuid-sandbox',
-    ],
-  });
+  const browser =
+    spectatorBrowser === 'Firefox'
+      ? await firefox.launch({ firefoxUserPrefs: { 'media.autoplay.default': 0 } })
+      : await chromium.launch({
+          args: [
+            '--use-fake-ui-for-media-stream',
+            '--use-fake-device-for-media-stream',
+            '--autoplay-policy=no-user-gesture-required',
+            '--no-sandbox',
+            '--disable-setuid-sandbox',
+          ],
+        });
   let shouldCloseBrowser = true;
 
   try {
@@ -1048,7 +1053,7 @@ const runSpectatorPhase = async (
     await waitForSpectatorConnection(spectatorPage, result);
 
     if (codec === 'h265') {
-      log('SPECTATOR', 'H.265 decode checks skipped — headless Chromium has no HEVC decoder');
+      log('SPECTATOR', `H.265 decode checks skipped — headless ${spectatorBrowser} has no HEVC decoder`);
       await new Promise((r) => {
         setTimeout(r, 3000);
       });
