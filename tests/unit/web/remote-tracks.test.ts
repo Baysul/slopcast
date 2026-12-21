@@ -2,7 +2,12 @@ import assert from 'node:assert/strict';
 
 import { test } from 'vite-plus/test';
 
-import { collectLiveTracks, hasPresenter, hasRemoteVideo } from '../../../apps/web/src/lib/remote-tracks.ts';
+import {
+  collectLiveTracks,
+  findUndecodableVideo,
+  hasPresenter,
+  hasRemoteVideo,
+} from '../../../apps/web/src/lib/remote-tracks.ts';
 import type { PlayableTrack, RoomLike } from '../../../apps/web/src/lib/remote-tracks.ts';
 
 interface FakeTrack extends PlayableTrack {
@@ -89,4 +94,37 @@ test('other spectators in the room do not count as the presenter', () => {
 
   assert.equal(hasPresenter(withPresenter), true);
   assert.equal(hasPresenter(onlySpectators), false);
+});
+
+interface VideoPub {
+  readonly trackSid: string;
+  readonly mimeType?: string;
+  readonly track?: unknown;
+}
+
+const videoRoom = (...publications: readonly VideoPub[]) => ({
+  remoteParticipants: new Map([
+    ['presenter', { videoTrackPublications: new Map(publications.map((pub) => [pub.trackSid, pub])) }],
+  ]),
+});
+
+const chromeCodecs = ['video/VP8', 'video/H264', 'video/AV1', 'video/rtx'];
+
+test('a codec missing from the browser is undecodable', () => {
+  const room = videoRoom({ mimeType: 'video/H265', trackSid: 'TR_1' });
+
+  assert.equal(findUndecodableVideo(room, chromeCodecs, new Set())?.trackSid, 'TR_1');
+});
+
+test('a codec the server refused is undecodable even if the browser lists it', () => {
+  const room = videoRoom({ mimeType: 'video/AV1', trackSid: 'TR_1' });
+
+  assert.equal(findUndecodableVideo(room, chromeCodecs, new Set()), undefined);
+  assert.equal(findUndecodableVideo(room, chromeCodecs, new Set(['TR_1']))?.trackSid, 'TR_1');
+});
+
+test('a subscribed video is never undecodable', () => {
+  const room = videoRoom({ mimeType: 'video/AV1', track: {}, trackSid: 'TR_1' });
+
+  assert.equal(findUndecodableVideo(room, [], new Set(['TR_1'])), undefined);
 });

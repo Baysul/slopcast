@@ -1,6 +1,6 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 
-import { ROOM_CODE_RE, isJsonObject, readString } from '@slopcast/shared-types';
+import { API_VERSION, ROOM_CODE_RE, isJsonObject, readString } from '@slopcast/shared-types';
 import { Router as createRouter } from 'express';
 import type { Request, Response, Router } from 'express';
 import { RoomServiceClient } from 'livekit-server-sdk';
@@ -17,12 +17,16 @@ const LIVEKIT_ROOM_TIMEOUT_S = 600;
 const NEXT_INDEX = 1;
 const ROOM_SWEEP_MS = 15_000;
 const SLOPCAST_OWNER = 'slopcast';
+// The presenter's codec ids (`native_livekit::NATIVE_VIDEO_CODECS`).
+const VIDEO_CODECS = new Set(['av1', 'h264', 'h265', 'vp8', 'vp9']);
 
 export interface ActiveRoom {
   closeKeyHash: string;
   presenterIdentity: string;
   presenterMissingSince: number | null;
   lastHeartbeatAt: number | null;
+  // Codecs a viewer could not play. The presenter app polls these and switches away from them.
+  unplayableCodecs: Set<string>;
 }
 
 // Room state lives in LiveKit room metadata so an API server restart adopts live rooms instead
@@ -224,6 +228,7 @@ const createActiveRoom = async (
     lastHeartbeatAt: null,
     presenterIdentity,
     presenterMissingSince: Date.now(),
+    unplayableCodecs: new Set(),
   });
 
   try {
@@ -268,7 +273,12 @@ export const initRoutes = (
         const parsed = parseRoomMetadata(room.metadata);
         if (parsed.kind === 'slopcast' && ROOM_CODE_RE.test(room.name)) {
           if (!activeRooms.has(room.name)) {
-            activeRooms.set(room.name, { ...parsed.room, lastHeartbeatAt: null, presenterMissingSince: null });
+            activeRooms.set(room.name, {
+              ...parsed.room,
+              lastHeartbeatAt: null,
+              presenterMissingSince: null,
+              unplayableCodecs: new Set(),
+            });
           }
         } else if (parsed.kind !== 'foreign') {
           // Tagged rooms without a persisted close key cannot be closed or refreshed by anyone.
@@ -334,10 +344,12 @@ export const initRoutes = (
     try {
       await ensureStartupCleanup();
       const rooms = await roomClient.listRooms();
-      response.json({ activeRooms: rooms.length, status: 'ok' });
+      response.json({ activeRooms: rooms.length, apiVersion: API_VERSION, status: 'ok' });
     } catch (error) {
       console.error('Health check failed:', error);
-      response.status(503).json({ activeRooms: 0, error: 'LiveKit unreachable', status: 'degraded' });
+      response
+        .status(503)
+        .json({ activeRooms: 0, apiVersion: API_VERSION, error: 'LiveKit unreachable', status: 'degraded' });
     }
   };
 
@@ -459,18 +471,46 @@ export const initRoutes = (
     if (!(await awaitStartup(res))) {
       return;
     }
-    if (!activeRooms.has(code)) {
+    const room = activeRooms.get(code);
+    if (!room) {
       res.status(404).json({ error: 'Room not found or closed' });
       return;
     }
 
     try {
       const participants = await roomClient.listParticipants(code);
-      res.json({ count: countSpectators(participants) });
+      res.json({ count: countSpectators(participants), unplayableCodecs: [...room.unplayableCodecs] });
     } catch (error) {
       console.error('Spectator count failed:', error);
       res.status(503).json({ error: 'Spectator count temporarily unavailable' });
     }
+  });
+
+  // A viewer whose browser cannot play the presenter's codec. Anyone with the link can watch,
+  // So anyone with it may ask; the presenter app only ever falls back to H.264 or VP8.
+  router.post('/api/rooms/:code/unplayable-codec', async (req, res) => {
+    const { code } = req.params;
+    if (!ROOM_CODE_RE.test(code)) {
+      res.status(400).json({ error: 'Invalid room code format' });
+      return;
+    }
+    const body: unknown = req.body;
+    const codec = isJsonObject(body) ? readString(body, 'codec')?.toLowerCase() : undefined;
+    if (codec === undefined || !VIDEO_CODECS.has(codec)) {
+      res.status(400).json({ error: 'Unknown video codec' });
+      return;
+    }
+    if (!(await awaitStartup(res))) {
+      return;
+    }
+    const room = activeRooms.get(code);
+    if (!room) {
+      res.status(404).json({ error: 'Room not found or closed' });
+      return;
+    }
+
+    room.unplayableCodecs.add(codec);
+    res.status(204).end();
   });
 
   return router;

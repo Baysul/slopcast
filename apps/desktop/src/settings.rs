@@ -369,7 +369,7 @@ impl SettingsView {
                         let endpoint = this.endpoint.read(cx).value().to_string(); this.dispatch(Command::ValidateEndpointDraft(endpoint), cx);
                     })))
                     .child(button("reset-endpoint", "Use default").ghost().on_click(cx.listener(|this, _, _, cx| this.dispatch(Command::EndpointReset, cx))))))
-            .children(self.view.endpoint_draft.as_ref().and_then(|draft| draft.message.clone()).or(self.view.endpoint.message.clone()).map(|message| ui::body(message, cx)));
+            .children(self.view.endpoint_draft.as_ref().map_or_else(|| self.view.endpoint.message.clone().or(self.view.endpoint.warning.clone()), |draft| draft.message.clone().or(self.view.endpoint.message.clone())).map(|message| ui::body(message, cx)));
         if let Some(candidate) = &self.view.endpoint_switch_candidate {
             block = block
                 .child(ui::body(

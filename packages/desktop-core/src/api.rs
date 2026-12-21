@@ -50,6 +50,43 @@ fn read_str<'a>(body: Option<&'a Value>, key: &str) -> Option<&'a str> {
     body?.as_object()?.get(key)?.as_str()
 }
 
+/// What the presenter polls while in a room.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoomStatus {
+    pub spectators: u32,
+    /// Codec ids a viewer could not play. Older servers omit them.
+    pub unplayable_codecs: Vec<String>,
+}
+
+/// Reads a `GET /spectators` response.
+#[must_use]
+pub fn room_status(body: &Value) -> Option<RoomStatus> {
+    let count = body.get("count")?.as_f64()?;
+    if !count.is_finite() {
+        return None;
+    }
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a finite, clamped spectator count"
+    )]
+    let spectators = count.clamp(0.0, f64::from(u32::MAX)) as u32;
+    let mut unplayable_codecs: Vec<String> = body
+        .get("unplayableCodecs")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_ascii_lowercase)
+        .collect();
+    unplayable_codecs.sort();
+    unplayable_codecs.dedup();
+    Some(RoomStatus {
+        spectators,
+        unplayable_codecs,
+    })
+}
+
 /// Classifies a `POST /presenter-token` response.
 #[must_use]
 pub fn heartbeat_result(status: u16, body: Option<&Value>) -> HeartbeatResult {
@@ -137,11 +174,39 @@ pub fn normalize_api_endpoint(input: &str) -> Result<String, EndpointFailure> {
     Ok(parsed.to_string().trim_end_matches('/').to_string())
 }
 
-/// Classifies a `/api/health` response.
+/// The presenter API version this app expects. The server reports its own in `/api/health`
+/// (`API_VERSION` in `@slopcast/shared-types`); bump both together when the API changes.
+pub const API_VERSION: u64 = 1;
+
+/// A reachable, healthy Slopcast API.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HealthyEndpoint {
+    pub url: String,
+    /// Set when the server's API version differs from this app's.
+    pub warning: Option<String>,
+}
+
+/// A warning when the server's API version differs from [`API_VERSION`]. Servers from before
+/// versioning report none.
+#[must_use]
+pub fn api_version_warning(reported: Option<u64>) -> Option<String> {
+    match reported {
+        Some(version) if version == API_VERSION => None,
+        Some(version) if version > API_VERSION => Some(format!(
+            "The server is newer than this app (API {version}, app expects {API_VERSION}). Update Slopcast."
+        )),
+        Some(version) => Some(format!(
+            "The server is older than this app (API {version}, app expects {API_VERSION}). Some features may not work."
+        )),
+        None => Some("The server is older than this app. Some features may not work.".into()),
+    }
+}
+
+/// Classifies a `/api/health` response and returns the API version it reports, if any.
 ///
 /// # Errors
 /// Returns the reason the response is not a healthy Slopcast API.
-pub fn health_result(status: u16, body: Option<&Value>) -> Result<(), EndpointFailure> {
+pub fn health_result(status: u16, body: Option<&Value>) -> Result<Option<u64>, EndpointFailure> {
     if status == 503 {
         return Err(failure(
             EndpointErrorKind::Unhealthy,
@@ -159,7 +224,9 @@ pub fn health_result(status: u16, body: Option<&Value>) -> Result<(), EndpointFa
             EndpointErrorKind::Unexpected,
             "The endpoint returned an unreadable health response.",
         )),
-        Some(body) if read_str(Some(body), "status") == Some("ok") => Ok(()),
+        Some(body) if read_str(Some(body), "status") == Some("ok") => {
+            Ok(body.get("apiVersion").and_then(Value::as_u64))
+        }
         Some(_) => Err(failure(
             EndpointErrorKind::Unexpected,
             "The endpoint did not identify itself as a healthy Slopcast API.",
@@ -262,7 +329,7 @@ impl RoomApi {
         ))
     }
 
-    pub async fn spectator_count(&self, room: &PreparedRoom) -> Option<u32> {
+    pub async fn room_status(&self, room: &PreparedRoom) -> Option<RoomStatus> {
         let response = self
             .client
             .get(format!(
@@ -277,13 +344,7 @@ impl RoomApi {
         if !response.status().is_success() {
             return None;
         }
-        let count = json_body(response).await?.get("count")?.as_f64()?;
-        #[allow(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "a finite, clamped spectator count"
-        )]
-        (count.is_finite()).then(|| count.clamp(0.0, f64::from(u32::MAX)) as u32)
+        room_status(&json_body(response).await?)
     }
 
     pub async fn heartbeat(&self, room: &PreparedRoom, timeout: Duration) -> HeartbeatResult {
@@ -312,7 +373,7 @@ impl RoomApi {
     ///
     /// # Errors
     /// Returns a classified failure with a user-facing message.
-    pub async fn check_endpoint(&self, input: &str) -> Result<String, EndpointFailure> {
+    pub async fn check_endpoint(&self, input: &str) -> Result<HealthyEndpoint, EndpointFailure> {
         let endpoint = normalize_api_endpoint(input)?;
         let response = self
             .client
@@ -339,8 +400,11 @@ impl RoomApi {
         } else {
             None
         };
-        health_result(status, body.as_ref())?;
-        Ok(endpoint)
+        let reported = health_result(status, body.as_ref())?;
+        Ok(HealthyEndpoint {
+            url: endpoint,
+            warning: api_version_warning(reported),
+        })
     }
 }
 
@@ -348,6 +412,21 @@ impl RoomApi {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn room_status_reads_unplayable_codecs() {
+        let status = room_status(&json!({"count": 2, "unplayableCodecs": ["AV1", "av1", 3]}));
+        assert_eq!(
+            status,
+            Some(RoomStatus {
+                spectators: 2,
+                unplayable_codecs: vec!["av1".into()],
+            })
+        );
+        let older = room_status(&json!({"count": 1})).map(|s| s.unplayable_codecs);
+        assert_eq!(older, Some(Vec::new()));
+        assert_eq!(room_status(&json!({})), None);
+    }
 
     #[test]
     fn heartbeat_classification_matches_the_renderer() {

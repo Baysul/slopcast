@@ -1357,6 +1357,7 @@ impl PresenterApp {
                 let color = match notice.level {
                     NoticeLevel::Info => cx.theme().muted_foreground,
                     NoticeLevel::Success => SUCCESS,
+                    NoticeLevel::Warning => cx.theme().warning,
                     NoticeLevel::Error => cx.theme().danger,
                 };
                 div()

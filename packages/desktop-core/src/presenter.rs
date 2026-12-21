@@ -89,6 +89,8 @@ pub struct EndpointHealth {
     pub availability: EndpointAvailability,
     pub healthy: bool,
     pub message: Option<String>,
+    /// Set when the healthy server's API version differs from this app's.
+    pub warning: Option<String>,
 }
 
 /// The Settings field's own edit, while it differs from the active or pending endpoint.
@@ -257,6 +259,7 @@ pub enum Command {
 pub enum NoticeLevel {
     Info,
     Success,
+    Warning,
     Error,
 }
 
@@ -316,6 +319,8 @@ struct Private {
     announced_loss: bool,
     replacement: Option<Replacement>,
     endpoint_revision: u32,
+    /// The last API version warning shown, so a re-check does not repeat it.
+    noticed_api_warning: Option<String>,
     selected_source: Option<SourceSelection>,
     tray_share: bool,
     stop_busy: bool,
@@ -323,6 +328,8 @@ struct Private {
     active_audio: Option<i32>,
     live_config_key: Option<ConfigKey>,
     active_codec: String,
+    /// Codecs a viewer in this room could not play; the stream avoids them.
+    unplayable_codecs: Vec<String>,
     telemetry: Option<TelemetryTracker>,
     config_endpoint: String,
     main_visible: bool,
@@ -352,6 +359,7 @@ impl Private {
         self.lost_since = None;
         self.announced_loss = false;
         self.view.room = None;
+        self.unplayable_codecs.clear();
     }
 
     fn stop_telemetry(&mut self) {
@@ -359,10 +367,19 @@ impl Private {
         self.view.telemetry = StreamTelemetry::default();
     }
 
+    /// The codec actually streamed; see [`codecs::stream_codec`].
+    fn stream_codec(&self) -> String {
+        codecs::stream_codec(
+            &self.view.settings.video_codec,
+            &self.view.codecs,
+            &self.unplayable_codecs,
+        )
+    }
+
     fn effective_bitrate(&self) -> f64 {
         let s = &self.view.settings;
         if s.auto_bitrate {
-            recommend_bitrate_cap(&s.video_codec, &s.resolution, s.fps, "static")
+            recommend_bitrate_cap(&self.stream_codec(), &s.resolution, s.fps, "static")
         } else {
             s.bitrate_limit
         }
@@ -379,7 +396,7 @@ impl Private {
         ConfigKey {
             auto: s.auto_bitrate,
             bitrate: self.effective_bitrate().round() as u64,
-            codec: s.video_codec.clone(),
+            codec: self.stream_codec(),
             fps: (s.fps * 1000.0).round() as u64,
             width,
             height,
@@ -387,7 +404,9 @@ impl Private {
     }
 
     fn capture_config(&self) -> native_livekit::CaptureConfig {
-        media::capture_config(&self.view.settings, self.effective_bitrate())
+        let mut config = media::capture_config(&self.view.settings, self.effective_bitrate());
+        config.video_codec = Some(self.stream_codec());
+        config
     }
 
     fn tick_inputs(&self) -> TickInputs {
@@ -544,6 +563,7 @@ impl Presenter {
             announced_loss: false,
             replacement: None,
             endpoint_revision: 0,
+            noticed_api_warning: None,
             selected_source: None,
             tray_share: false,
             stop_busy: false,
@@ -551,6 +571,7 @@ impl Presenter {
             active_audio: None,
             live_config_key: None,
             active_codec: String::new(),
+            unplayable_codecs: Vec::new(),
             telemetry: None,
             config_endpoint: options.config.api_endpoint.clone(),
             main_visible: true,
@@ -1154,17 +1175,26 @@ impl Inner {
     }
 
     async fn poll_room(self: &Arc<Self>, room: &PreparedRoom, generation: u64) {
-        let spectators = self.api.spectator_count(room).await;
+        let status = self.api.room_status(room).await;
         let connected = blocking(native_livekit::is_livekit_room_connected)
             .await
             .unwrap_or(false);
+        let mut codec_changed = false;
         let check_session = self.update(|p| {
             if p.room_generation != generation || p.view.closing_room {
                 return false;
             }
-            if let (Some(count), Some(view)) = (spectators, p.view.room.as_mut()) {
-                view.spectators = count;
-                p.view.telemetry.spectator_count = count;
+            if let Some(status) = status {
+                if let Some(view) = p.view.room.as_mut() {
+                    view.spectators = status.spectators;
+                    p.view.telemetry.spectator_count = status.spectators;
+                }
+                if p.unplayable_codecs != status.unplayable_codecs {
+                    let before = p.stream_codec();
+                    p.unplayable_codecs = status.unplayable_codecs;
+                    p.view.effective_bitrate = p.effective_bitrate();
+                    codec_changed = before != p.stream_codec();
+                }
             }
             if connected {
                 p.saw_connected = true;
@@ -1184,6 +1214,9 @@ impl Inner {
             }
             p.saw_connected
         });
+        if codec_changed {
+            self.schedule_live_update();
+        }
         if !check_session {
             return;
         }
@@ -1525,7 +1558,13 @@ impl Inner {
             return;
         }
         let session = self.next_session();
-        let (config, source) = self.read(|p| (p.capture_config(), p.selected_source));
+        let (config, source, published) = self.read(|p| {
+            (
+                p.capture_config(),
+                p.selected_source,
+                (p.config_key(), p.stream_codec()),
+            )
+        });
         let result = blocking(move || media::start_combined(config, source))
             .await
             .and_then(|r| r);
@@ -1545,7 +1584,7 @@ impl Inner {
             self.cleanup_failed_share().await;
             return;
         }
-        self.activate_live(session).await;
+        self.activate_live(session, published).await;
     }
 
     // ----- Capture -------------------------------------------------------------------------
@@ -1673,7 +1712,13 @@ impl Inner {
         if self.session() != session {
             return Ok(());
         }
-        let (config, source) = self.read(|p| (p.capture_config(), p.selected_source));
+        let (config, source, published) = self.read(|p| {
+            (
+                p.capture_config(),
+                p.selected_source,
+                (p.config_key(), p.stream_codec()),
+            )
+        });
         if let Err(error) = blocking(move || media::go_live(config, source))
             .await
             .and_then(|r| r)
@@ -1685,11 +1730,12 @@ impl Inner {
             self.cleanup_failed_share().await;
             return Ok(());
         }
-        self.activate_live(session).await;
+        self.activate_live(session, published).await;
         Ok(())
     }
 
-    async fn activate_live(self: &Arc<Self>, session: u64) {
+    /// `published` is the config key and codec the encoder was started with.
+    async fn activate_live(self: &Arc<Self>, session: u64, published: (ConfigKey, String)) {
         if self.session() != session {
             return;
         }
@@ -1701,14 +1747,17 @@ impl Inner {
         if self.session() != session {
             return;
         }
+        let (key, codec) = published;
         self.update(|p| {
-            p.active_codec = p.view.settings.video_codec.clone();
-            p.live_config_key = Some(p.config_key());
+            p.active_codec = codec;
+            p.live_config_key = Some(key);
             p.view.capture = CaptureStage::Live;
             let tracker = TelemetryTracker::start(p.tick_inputs());
             p.view.telemetry = tracker.current().clone();
             p.telemetry = Some(tracker);
         });
+        // Settings or a viewer's codec report may have changed while going live.
+        self.schedule_live_update();
         self.notice(
             NoticeLevel::Success,
             NoticeScope::Main,
@@ -2138,6 +2187,7 @@ impl Inner {
         p.view.endpoint.availability = EndpointAvailability::Healthy;
         p.view.endpoint.healthy = true;
         p.view.endpoint.message = None;
+        p.view.endpoint.warning = None;
     }
 
     async fn persist_endpoint_fields(&self) {
@@ -2191,6 +2241,7 @@ impl Inner {
                     availability: EndpointAvailability::Checking,
                     healthy: false,
                     message: None,
+                    warning: None,
                 };
                 target
             });
@@ -2199,10 +2250,14 @@ impl Inner {
                 return;
             }
             let validated = inner.update(|p| match result {
-                Ok(endpoint) => {
+                Ok(healthy) => {
                     p.view.endpoint.availability = EndpointAvailability::Healthy;
                     p.view.endpoint.healthy = true;
-                    Some(endpoint)
+                    p.view.endpoint.warning.clone_from(&healthy.warning);
+                    let new_warning = healthy.warning.as_ref() != p.noticed_api_warning.as_ref();
+                    p.noticed_api_warning.clone_from(&healthy.warning);
+                    let notice = healthy.warning.filter(|_| new_warning);
+                    Some((healthy.url, notice))
                 }
                 Err(failure) => {
                     p.view.endpoint.availability = EndpointAvailability::Error;
@@ -2210,7 +2265,15 @@ impl Inner {
                     None
                 }
             });
-            if let Some(endpoint) = validated {
+            if let Some((endpoint, notice)) = validated {
+                if let Some(warning) = notice {
+                    inner.notice(
+                        NoticeLevel::Warning,
+                        NoticeScope::Main,
+                        "Server version mismatch",
+                        &warning,
+                    );
+                }
                 inner.endpoint_validated(endpoint).await;
             }
         });
@@ -2230,15 +2293,19 @@ impl Inner {
             return;
         }
         match result {
-            Ok(endpoint) => {
+            Ok(healthy) => {
                 self.update(|p| {
+                    if healthy.url == p.view.settings.api_endpoint {
+                        p.view.endpoint.warning.clone_from(&healthy.warning);
+                        p.noticed_api_warning.clone_from(&healthy.warning);
+                    }
                     p.view.endpoint_draft = Some(EndpointDraft {
-                        text: endpoint.clone(),
+                        text: healthy.url.clone(),
                         availability: EndpointAvailability::Healthy,
-                        message: None,
+                        message: healthy.warning.clone(),
                     });
                 });
-                self.endpoint_validated(endpoint).await;
+                self.endpoint_validated(healthy.url).await;
             }
             Err(failure) => self.update(|p| {
                 if let Some(draft) = p.view.endpoint_draft.as_mut() {
@@ -2368,11 +2435,20 @@ impl Inner {
             });
             log::info!("[Presenter] Live encoder update: {summary}");
             if previous_codec != codec {
+                let message = if inner.read(|p| p.unplayable_codecs.contains(&previous_codec)) {
+                    format!(
+                        "A viewer couldn't play {}, so the stream switched to {}.",
+                        codecs::codec_label(&previous_codec),
+                        codecs::codec_label(&codec)
+                    )
+                } else {
+                    format!("Switched video codec to {}", codecs::codec_label(&codec))
+                };
                 inner.notice(
                     NoticeLevel::Info,
                     NoticeScope::Main,
                     "Video codec updated",
-                    &format!("Switched video codec to {}", codecs::codec_label(&codec)),
+                    &message,
                 );
             }
         });

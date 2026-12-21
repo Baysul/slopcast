@@ -365,6 +365,7 @@ const sweptRoom = (lastHeartbeatAt: number | null, presenterMissingSince: number
   lastHeartbeatAt,
   presenterIdentity: 'presenter-abc-123-xyz-1',
   presenterMissingSince,
+  unplayableCodecs: new Set(),
 });
 
 test('sweep keeps a room whose presenter is heartbeating while away from LiveKit', async () => {
@@ -394,4 +395,40 @@ test('sweep closes a room only after the presenter is gone for the full grace pe
   await sweepActiveRoom(client, activeRooms, 'abc-123-xyz', room, start + PRESENTER_GRACE_MS);
   assert.ok(!activeRooms.has('abc-123-xyz'));
   assert.ok(!client.rooms.has('abc-123-xyz'));
+});
+
+test('a viewer can report a codec it cannot play, and the presenter sees it', async () => {
+  const server = await startTestServer();
+  try {
+    const room = await createRoom(server.base);
+    const report = (codec: string) =>
+      fetch(`${server.base}/api/rooms/${room.code}/unplayable-codec`, {
+        body: JSON.stringify({ codec }),
+        headers: { 'Content-Type': 'application/json' },
+        method: 'POST',
+      });
+
+    assert.equal((await report('AV1')).status, 204);
+    assert.equal((await report('mpeg2')).status, 400);
+
+    const response = await fetch(`${server.base}/api/rooms/${room.code}/spectators`);
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { count: 0, unplayableCodecs: ['av1'] });
+  } finally {
+    await server.close();
+  }
+});
+
+test('codec reports for an unknown room are 404', async () => {
+  const server = await startTestServer();
+  try {
+    const response = await fetch(`${server.base}/api/rooms/zzz-999-qqq/unplayable-codec`, {
+      body: JSON.stringify({ codec: 'av1' }),
+      headers: { 'Content-Type': 'application/json' },
+      method: 'POST',
+    });
+    assert.equal(response.status, 404);
+  } finally {
+    await server.close();
+  }
 });

@@ -65,3 +65,45 @@ export const isPresenter = (participant: { readonly identity: string }): boolean
 
 export const hasPresenter = <T extends PlayableTrack>(room: RoomLike<T>): boolean =>
   [...room.remoteParticipants.values()].some(isPresenter);
+
+interface VideoPublicationLike {
+  readonly trackSid: string;
+  readonly mimeType?: string;
+  readonly track?: unknown;
+}
+
+interface VideoRoomLike<P extends VideoPublicationLike> {
+  readonly remoteParticipants: ReadonlyMap<string, { readonly videoTrackPublications: ReadonlyMap<string, P> }>;
+}
+
+// A video this browser cannot receive. LiveKit never subscribes to it, so without this check the
+// Page would wait for the stream forever. The server can refuse a codec the browser supports
+// (stock LiveKit does this for AV1 in Safari and Firefox), so a refusal counts too.
+export const findUndecodableVideo = <P extends VideoPublicationLike>(
+  room: VideoRoomLike<P>,
+  receiverMimes: readonly string[],
+  refusedSids: ReadonlySet<string>,
+): P | undefined => {
+  const receivable = receiverMimes.map((mime) => mime.toUpperCase());
+  for (const participant of room.remoteParticipants.values()) {
+    for (const publication of participant.videoTrackPublications.values()) {
+      if (publication.track !== undefined) {
+        continue;
+      }
+      if (refusedSids.has(publication.trackSid)) {
+        return publication;
+      }
+      const codec = publication.mimeType?.toUpperCase().replace(/^VIDEO\//u, '');
+      // An empty list means the browser did not say, not that it plays nothing.
+      if (
+        receivable.length > 0 &&
+        codec !== undefined &&
+        codec !== '' &&
+        !receivable.some((mime) => mime.includes(codec))
+      ) {
+        return publication;
+      }
+    }
+  }
+  return undefined;
+};
