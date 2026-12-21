@@ -1,11 +1,11 @@
 //! Native settings window observing the same presenter as the main window.
 
-use crate::app::{PresenterApp, SUCCESS};
-use crate::ui::{self, button};
+use crate::app::PresenterApp;
+use crate::ui::{self, SUCCESS, button};
 use desktop_core::preferences::{
     ACTIONS, AppearanceMode, ColorTheme, DesktopPreferences, FontFamily,
 };
-use desktop_core::presenter::{Command, EndpointAvailability, Snapshot};
+use desktop_core::presenter::{Command, EndpointAvailability, Notice, Snapshot};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::IndexPath;
 use gpui_kit::component::button::ButtonVariants;
@@ -22,7 +22,7 @@ pub fn open(
     view: Snapshot,
     snapshots: Option<tokio::sync::watch::Receiver<Snapshot>>,
     cx: &mut App,
-) -> Option<AnyWindowHandle> {
+) -> Option<(AnyWindowHandle, WeakEntity<SettingsView>)> {
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::new(
             point(px(180.), px(140.)),
@@ -42,7 +42,7 @@ pub fn open(
     match open_window(options, cx, |window, cx| {
         cx.new(|cx| SettingsView::new(owner, view, snapshots, window, cx))
     }) {
-        Ok((handle, _)) => Some(handle),
+        Ok((handle, view)) => Some((handle, view.downgrade())),
         Err(error) => {
             log::error!("Cannot open settings: {error}");
             None
@@ -52,9 +52,12 @@ pub fn open(
 
 type SelectOptions = (&'static str, String, Vec<(String, String)>);
 
-struct SettingsView {
+pub(crate) struct SettingsView {
     owner: Entity<PresenterApp>,
     view: Snapshot,
+    /// Toasts on screen, oldest first, each with the id its timer removes.
+    notices: Vec<(u64, Notice)>,
+    next_notice: u64,
     endpoint: Entity<InputState>,
     bitrate: Entity<InputState>,
     directory: Entity<InputState>,
@@ -286,6 +289,8 @@ impl SettingsView {
         Self {
             owner,
             view,
+            notices: Vec::new(),
+            next_notice: 0,
             endpoint,
             bitrate,
             directory,
@@ -305,6 +310,26 @@ impl SettingsView {
 
     fn dispatch(&self, command: Command, cx: &mut Context<Self>) {
         self.owner.update(cx, |app, _| app.send(command));
+    }
+
+    /// Shows a toast for six seconds. A repeat replaces the one on screen, so dragging the
+    /// bitrate slider leaves one "saved" toast rather than a stack.
+    pub(crate) fn show_notice(&mut self, notice: Notice, cx: &mut Context<Self>) {
+        self.notices.retain(|(_, shown)| shown != &notice);
+        self.next_notice += 1;
+        let id = self.next_notice;
+        self.notices.push((id, notice));
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(6))
+                .await;
+            let _ = this.update(cx, |settings, cx| {
+                settings.notices.retain(|(shown, _)| *shown != id);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     fn save(
@@ -364,7 +389,7 @@ impl SettingsView {
             EndpointAvailability::Typing => None,
             EndpointAvailability::Checking => Some(ui::body("Checking endpoint…", cx)),
             EndpointAvailability::Healthy => Some(line(
-                message.unwrap_or_else(|| "Connected.".into()),
+                message.map_or_else(|| "Connected.".into(), |m| format!("Connected. {m}")),
                 SUCCESS,
             )),
             EndpointAvailability::Error => message.map(|text| line(text, cx.theme().danger)),
@@ -856,6 +881,10 @@ impl Render for SettingsView {
                         }),
                     ),
             )
+            .child(ui::notice_stack(
+                self.notices.iter().rev().map(|(_, notice)| notice),
+                cx,
+            ))
     }
 }
 

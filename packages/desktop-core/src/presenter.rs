@@ -94,10 +94,10 @@ pub struct EndpointHealth {
 }
 
 /// The Settings status for a server that takes over when the open room closes.
-pub const ENDPOINT_APPLIES_LATER: &str =
-    "Connected. Slopcast switches to this server when the room closes.";
-const ENDPOINT_APPLIED: &str = "Connected. Slopcast now uses this server.";
-const ENDPOINT_CURRENT: &str = "Connected. Slopcast already uses this server.";
+pub const ENDPOINT_APPLIES_LATER: &str = "Slopcast switches to this server when the room closes.";
+const ENDPOINT_APPLIED: &str = "Slopcast now uses this server.";
+const ENDPOINT_CURRENT: &str = "Slopcast already uses this server.";
+const ENDPOINT_NEEDS_CHOICE: &str = "Choose below whether to replace the room now.";
 
 /// What a healthy endpoint check led to.
 enum Validated {
@@ -2207,18 +2207,26 @@ impl Inner {
         p.view.settings.api_endpoint_is_custom = true;
         p.view.settings.pending_api_endpoint = None;
         Self::report_draft(p, endpoint, ENDPOINT_APPLIED);
+        // A version warning Settings already showed is not raised again in the main window.
+        let warning = Self::checked_draft(p, endpoint).and_then(|draft| draft.warning.clone());
+        p.noticed_api_warning.clone_from(&warning);
         p.view.endpoint.target = Some(endpoint.into());
         p.view.endpoint.availability = EndpointAvailability::Healthy;
         p.view.endpoint.healthy = true;
         p.view.endpoint.message = None;
-        p.view.endpoint.warning = None;
+        p.view.endpoint.warning = warning;
+    }
+
+    /// The Settings check of `endpoint`, if it is the last one and it passed.
+    fn checked_draft<'a>(p: &'a mut Private, endpoint: &str) -> Option<&'a mut EndpointDraft> {
+        p.view.endpoint_draft.as_mut().filter(|draft| {
+            draft.text == endpoint && draft.availability == EndpointAvailability::Healthy
+        })
     }
 
     /// Updates the Settings status line when it shows a healthy check of `endpoint`.
     fn report_draft(p: &mut Private, endpoint: &str, message: &str) {
-        if let Some(draft) = p.view.endpoint_draft.as_mut().filter(|draft| {
-            draft.text == endpoint && draft.availability == EndpointAvailability::Healthy
-        }) {
+        if let Some(draft) = Self::checked_draft(p, endpoint) {
             draft.message = Some(message.into());
         }
     }
@@ -2337,25 +2345,43 @@ impl Inner {
                         text: healthy.url.clone(),
                         availability: EndpointAvailability::Healthy,
                         message: None,
-                        warning: healthy.warning,
+                        warning: healthy.warning.clone(),
                     });
                 });
-                // Applying reports itself, and a switch that needs a choice shows the choice.
                 let status = match self.endpoint_validated(healthy.url.clone()).await {
                     Validated::Current => ENDPOINT_CURRENT,
                     Validated::Deferred => ENDPOINT_APPLIES_LATER,
-                    Validated::Applied | Validated::NeedsChoice => return,
+                    Validated::Applied => ENDPOINT_APPLIED,
+                    Validated::NeedsChoice => ENDPOINT_NEEDS_CHOICE,
                 };
-                if self.draft_check.load(Ordering::Acquire) == generation {
-                    self.update(|p| Self::report_draft(p, &healthy.url, status));
+                if self.draft_check.load(Ordering::Acquire) != generation {
+                    return;
                 }
+                self.update(|p| Self::report_draft(p, &healthy.url, status));
+                let (level, title, message) = match &healthy.warning {
+                    Some(warning) => (
+                        NoticeLevel::Warning,
+                        "Server version mismatch",
+                        format!("{status} {warning}"),
+                    ),
+                    None => (NoticeLevel::Success, "Server connected", status.to_owned()),
+                };
+                self.notice(level, NoticeScope::Settings, title, &message);
             }
-            Err(failure) => self.update(|p| {
-                if let Some(draft) = p.view.endpoint_draft.as_mut() {
-                    draft.availability = EndpointAvailability::Error;
-                    draft.message = Some(failure.message);
-                }
-            }),
+            Err(failure) => {
+                self.update(|p| {
+                    if let Some(draft) = p.view.endpoint_draft.as_mut() {
+                        draft.availability = EndpointAvailability::Error;
+                        draft.message = Some(failure.message.clone());
+                    }
+                });
+                self.notice(
+                    NoticeLevel::Error,
+                    NoticeScope::Settings,
+                    "Server check failed",
+                    &failure.message,
+                );
+            }
         }
     }
 

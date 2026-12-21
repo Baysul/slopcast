@@ -11,15 +11,14 @@ use crate::ui::{self, button, icon, section_heading};
 use desktop_core::audio::{NO_AUDIO, SYSTEM_AUDIO};
 use desktop_core::media::{self, CaptureSource, SourceKind};
 use desktop_core::presenter::{
-    CaptureStage, Command, Confirmation, DesktopAction, Event, Notice, NoticeLevel, Presenter,
-    RoomConnection, Snapshot,
+    CaptureStage, Command, Confirmation, DesktopAction, Event, Notice, NoticeLevel, NoticeScope,
+    Presenter, RoomConnection, Snapshot,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::{ActiveTheme, Disableable, StyledExt};
 use gpui_kit::*;
 
-pub(crate) const SUCCESS: Hsla = hsla(0.3600, 0.5500, 0.5600, 1.0);
 const SIDEBAR_WIDTH: Pixels = px(352.);
 
 /// Starts the process-lifetime presenter and opens its main window.
@@ -148,7 +147,7 @@ pub(crate) struct PresenterApp {
     visibility: Option<Subscription>,
     visible: bool,
     tray_ready: bool,
-    settings: Option<AnyWindowHandle>,
+    settings: Option<(AnyWindowHandle, WeakEntity<crate::settings::SettingsView>)>,
     focus: FocusHandle,
     title_drag: ui::TitleDrag,
     telemetry_visible: bool,
@@ -330,6 +329,15 @@ impl PresenterApp {
     fn handle_event(&mut self, event: Event, cx: &mut Context<Self>) {
         match event {
             Event::Notice(notice) => {
+                // Settings notices show in the Settings window while it is open.
+                if notice.scope == NoticeScope::Settings
+                    && let Some((_, settings)) = &self.settings
+                    && settings
+                        .update(cx, |settings, cx| settings.show_notice(notice.clone(), cx))
+                        .is_ok()
+                {
+                    return;
+                }
                 if !self.visible {
                     cx.show_system_notification(SystemNotification {
                         tag: "slopcast-status".into(),
@@ -397,7 +405,7 @@ impl PresenterApp {
     }
 
     pub(super) fn open_settings(&mut self, cx: &mut Context<Self>) {
-        if let Some(handle) = self.settings
+        if let Some((handle, _)) = &self.settings
             && handle
                 .update(cx, |_, window, _| window.activate_window())
                 .is_ok()
@@ -1345,37 +1353,7 @@ impl PresenterApp {
     }
 
     fn render_notices(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .absolute()
-            .bottom_4()
-            .right_4()
-            .w(px(356.))
-            .flex()
-            .flex_col()
-            .gap_2()
-            .children(self.notices.iter().rev().take(3).map(|notice| {
-                let color = match notice.level {
-                    NoticeLevel::Info => cx.theme().muted_foreground,
-                    NoticeLevel::Success => SUCCESS,
-                    NoticeLevel::Warning => cx.theme().warning,
-                    NoticeLevel::Error => cx.theme().danger,
-                };
-                div()
-                    .p_4()
-                    .rounded_lg()
-                    .shadow_lg()
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .bg(cx.theme().background)
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_semibold()
-                            .text_color(color)
-                            .child(notice.title.clone()),
-                    )
-                    .child(ui::body(notice.message.clone(), cx))
-            }))
+        ui::notice_stack(self.notices.iter().rev(), cx)
     }
 
     fn render_platform_notice(&self, cx: &App) -> AnyElement {

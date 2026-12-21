@@ -1,4 +1,5 @@
 //! Shared native rendering of the former desktop CSS tokens and window chrome.
+use desktop_core::presenter::{Notice, NoticeLevel};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::{ActiveTheme, Icon, StyledExt};
@@ -6,6 +7,43 @@ use gpui_kit::*;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
+
+pub const SUCCESS: Hsla = hsla(0.3600, 0.5500, 0.5600, 1.0);
+
+/// Toasts in the window's bottom-right corner, newest first.
+pub fn notice_stack<'a>(newest_first: impl Iterator<Item = &'a Notice>, cx: &App) -> Div {
+    div()
+        .absolute()
+        .bottom_4()
+        .right_4()
+        .w(px(356.))
+        .flex()
+        .flex_col()
+        .gap_2()
+        .children(newest_first.take(3).map(|notice| {
+            let color = match notice.level {
+                NoticeLevel::Info => cx.theme().muted_foreground,
+                NoticeLevel::Success => SUCCESS,
+                NoticeLevel::Warning => cx.theme().warning,
+                NoticeLevel::Error => cx.theme().danger,
+            };
+            div()
+                .p_4()
+                .rounded_lg()
+                .shadow_lg()
+                .border_1()
+                .border_color(cx.theme().border)
+                .bg(cx.theme().background)
+                .child(
+                    div()
+                        .text_sm()
+                        .font_semibold()
+                        .text_color(color)
+                        .child(notice.title.clone()),
+                )
+                .children((!notice.message.is_empty()).then(|| body(notice.message.clone(), cx)))
+        }))
+}
 
 pub fn icon(name: IconName, size: f32, color: impl Into<Hsla>) -> Icon {
     Icon::new(name).size(px(size)).text_color(color)
