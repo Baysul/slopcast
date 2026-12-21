@@ -17,7 +17,13 @@ import {
   isRoomGone,
   reconnectDelayMs,
 } from '../lib/reconnect';
-import { collectLiveTracks, hasPresenter, hasRemoteVideo, isPresenter } from '../lib/remote-tracks';
+import {
+  collectLiveTracks,
+  findUndecodableVideo,
+  hasPresenter,
+  hasRemoteVideo,
+  isPresenter,
+} from '../lib/remote-tracks';
 
 type StatusVariant = 'live' | 'paused' | 'disconnected' | 'info';
 
@@ -155,24 +161,8 @@ const attachExistingTracks = (
 const codecName = (publication: RemoteTrackPublication): string =>
   publication.mimeType?.replace(/^video\//iu, '').toUpperCase() ?? 'this';
 
-// A video publication whose codec this browser cannot receive. LiveKit never subscribes to it, so
-// Without this check the page would wait for the stream forever.
-const findUndecodableVideo = (room: Room): RemoteTrackPublication | undefined => {
-  const receiverCodecs =
-    RTCRtpReceiver.getCapabilities('video')?.codecs.map((codec) => codec.mimeType.toUpperCase()) ?? [];
-  return [...room.remoteParticipants.values()]
-    .flatMap((participant) => [...participant.videoTrackPublications.values()])
-    .find((publication) => {
-      if (publication.track) {
-        return false;
-      }
-      const mime = publication.mimeType?.toUpperCase();
-      if (mime === undefined || mime === '') {
-        return false;
-      }
-      return !receiverCodecs.some((receiverMime) => receiverMime.includes(mime.replace(/^VIDEO\//u, '')));
-    });
-};
+const receiverVideoMimes = (): string[] =>
+  RTCRtpReceiver.getCapabilities('video')?.codecs.map((codec) => codec.mimeType) ?? [];
 
 const firstVideoReceiver = (room: Room): RTCRtpReceiver | undefined => {
   for (const participant of room.remoteParticipants.values()) {
@@ -329,11 +319,15 @@ export const RoomPage: React.FC = () => {
   const [isViewerPaused, setIsViewerPaused] = useState(false);
   const [decoderStalled, setDecoderStalled] = useState(false);
   const [stalledCodec, setStalledCodec] = useState<string | null>(null);
+  // Set while the presenter's video uses a codec this browser cannot receive. It outranks the
+  // Connection status, which other events keep rewriting to "waiting".
+  const [undecodableCodec, setUndecodableCodec] = useState<string | null>(null);
 
   const resetConnectionView = (): void => {
     setConnectionStatus('connecting');
     setStatusText('Connecting...');
     setErrorMsg(null);
+    setUndecodableCodec(null);
     setMediaStream(null);
     setDecoderStalled(false);
     setStalledCodec(null);
@@ -358,6 +352,7 @@ export const RoomPage: React.FC = () => {
   const controlsLastActiveAtRef = useRef(0);
   const areControlsVisibleRef = useRef<boolean>(true);
   const streamEndTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const refusedVideoSidsRef = useRef(new Set<string>());
   const connectFailedRef = useRef<boolean>(false);
   const rejoinTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const rejoinAttemptRef = useRef(0);
@@ -506,25 +501,52 @@ export const RoomPage: React.FC = () => {
       roomRef.current = null;
     }
 
+    // Older deployments may still inject the legacy global.
+    const { slopcastConfig, __SLOPCAST_CONFIG__: legacyConfig } = window;
+    const config = slopcastConfig ?? legacyConfig;
+    const apiEndpoint = config?.apiEndpoint;
+    const injectedLivekitUrl = config?.livekitUrl;
+
+    let baseUrl = `${window.location.protocol}//${window.location.hostname}:3001`;
+    if (apiEndpoint !== undefined && apiEndpoint !== '') {
+      baseUrl = apiEndpoint;
+    } else if (injectedLivekitUrl !== undefined && injectedLivekitUrl !== '') {
+      baseUrl = injectedLivekitUrl.replace(/^ws(?<secure>s?):\/\//u, 'http$<secure>://');
+    }
+
     const room = new Room({ adaptiveStream: false });
     roomRef.current = room;
 
-    const reportUndecodableVideo = (publication: RemoteTrackPublication): void => {
-      const codec = codecName(publication);
-      resetDecoderStall();
-      setConnectionStatus('error');
-      setStatusText(`This browser cannot decode ${codec} video`);
-      setErrorMsg(
-        `The presenter is streaming ${codec}, which this browser does not support. ` +
-          'Ask them to switch to VP8 or H.264, or try another browser.',
-      );
+    refusedVideoSidsRef.current = new Set();
+    const refusedVideoSids = refusedVideoSidsRef.current;
+
+    // The presenter's app polls these reports and switches to a codec every browser can play.
+    const reportedCodecs = new Set<string>();
+    const reportUnplayableCodec = (codec: string): void => {
+      if (reportedCodecs.has(codec)) {
+        return;
+      }
+      reportedCodecs.add(codec);
+      fetch(`${baseUrl}/api/rooms/${encodeURIComponent(roomId)}/unplayable-codec`, {
+        body: JSON.stringify({ codec }),
+        headers: { 'Content-Type': 'application/json' },
+        method: 'POST',
+      }).catch((err: unknown) => {
+        console.warn('[Room] codec report failed:', err);
+      });
     };
 
+    // Run whenever the presenter's video publications or subscriptions change.
     const checkVideoCodecs = (): void => {
-      const unsupported = findUndecodableVideo(room);
+      const unsupported = findUndecodableVideo(room, receiverVideoMimes(), refusedVideoSids);
       if (unsupported) {
-        reportUndecodableVideo(unsupported);
+        resetDecoderStall();
+        const mime = unsupported.mimeType;
+        if (mime !== undefined && mime !== '') {
+          reportUnplayableCodec(mime.replace(/^video\//iu, '').toLowerCase());
+        }
       }
+      setUndecodableCodec(unsupported ? codecName(unsupported) : null);
     };
 
     room.on(RoomEvent.TrackSubscribed, (track: RemoteTrack) => {
@@ -549,9 +571,8 @@ export const RoomPage: React.FC = () => {
       } else if (!hasRemoteVideo(room)) {
         setConnectionStatus('connecting');
         setStatusText('Connected — waiting for stream...');
-        // Audio arriving must not hide that the presenter's video cannot be decoded here.
-        checkVideoCodecs();
       }
+      checkVideoCodecs();
     });
 
     room.on(RoomEvent.TrackUnsubscribed, (track: RemoteTrack) => {
@@ -609,7 +630,8 @@ export const RoomPage: React.FC = () => {
           return;
         }
         if (reason === SubscriptionError.SE_CODEC_UNSUPPORTED) {
-          reportUndecodableVideo(publication);
+          refusedVideoSids.add(trackSid);
+          checkVideoCodecs();
           return;
         }
         setStatusText('Could not receive the stream');
@@ -653,6 +675,8 @@ export const RoomPage: React.FC = () => {
         return;
       }
       resetDecoderStall();
+      // A disconnect drops the presenter's tracks without a TrackUnpublished event.
+      setUndecodableCodec(null);
       switch (classifyDisconnect(reason)) {
         case 'ignore':
           return;
@@ -669,6 +693,15 @@ export const RoomPage: React.FC = () => {
       if (isStale()) {
         return;
       }
+      checkVideoCodecs();
+    });
+
+    // A republish in another codec replaces the video this browser could not receive.
+    room.on(RoomEvent.TrackUnpublished, (publication: RemoteTrackPublication) => {
+      if (isStale()) {
+        return;
+      }
+      refusedVideoSids.delete(publication.trackSid);
       checkVideoCodecs();
     });
 
@@ -693,19 +726,6 @@ export const RoomPage: React.FC = () => {
       setConnectionStatus('disconnected');
       setStatusText('Presenter disconnected — waiting for them to reconnect...');
     });
-
-    // Older deployments may still inject the legacy global.
-    const { slopcastConfig, __SLOPCAST_CONFIG__: legacyConfig } = window;
-    const config = slopcastConfig ?? legacyConfig;
-    const apiEndpoint = config?.apiEndpoint;
-    const injectedLivekitUrl = config?.livekitUrl;
-
-    let baseUrl = `${window.location.protocol}//${window.location.hostname}:3001`;
-    if (apiEndpoint !== undefined && apiEndpoint !== '') {
-      baseUrl = apiEndpoint;
-    } else if (injectedLivekitUrl !== undefined && injectedLivekitUrl !== '') {
-      baseUrl = injectedLivekitUrl.replace(/^ws(?<secure>s?):\/\//u, 'http$<secure>://');
-    }
 
     const getToken = async (): Promise<{ token: string; livekitUrl: string }> => {
       const controller = new AbortController();
@@ -788,6 +808,7 @@ export const RoomPage: React.FC = () => {
         connectFailedRef.current = true;
         const message = err instanceof Error ? err.message : String(err);
         if (isRoomGone(err)) {
+          setUndecodableCodec(null);
           setConnectionStatus('closed');
           setStatusText(hasJoinedRef.current ? 'Stream ended' : 'Room not found');
           setErrorMsg(hasJoinedRef.current ? null : `${message}. Check the link with the presenter.`);
@@ -932,7 +953,16 @@ export const RoomPage: React.FC = () => {
   // A paused viewer is watching a frozen frame: never call that "Live", and keep the controls up.
   const isPausedView = connectionStatus === 'live' && isViewerPaused;
   let variant = statusVariant();
-  let statusLabel = statusText;
+  let playerStatusText = statusText;
+  let alertMsg = errorMsg;
+  if (undecodableCodec !== null) {
+    variant = 'disconnected';
+    playerStatusText = `This browser cannot decode ${undecodableCodec} video`;
+    alertMsg =
+      `The presenter is streaming ${undecodableCodec}, which this browser cannot play. ` +
+      'Their app should switch codecs shortly. If not, ask them to pick H.264 or VP8.';
+  }
+  let statusLabel = playerStatusText;
   if (isPausedView) {
     variant = 'paused';
     statusLabel = 'Paused';
@@ -948,7 +978,7 @@ export const RoomPage: React.FC = () => {
         <VideoPlayer
           mediaStream={mediaStream}
           isLive={connectionStatus === 'live'}
-          statusText={statusText}
+          statusText={playerStatusText}
           onResync={handleResync}
           fullBleed
           getStatsFn={getStatsFn}
@@ -1002,14 +1032,14 @@ export const RoomPage: React.FC = () => {
         <SpectatorBanner compact />
       </div>
 
-      {errorMsg !== null && errorMsg !== '' && (
+      {alertMsg !== null && alertMsg !== '' && (
         <div className="fixed bottom-6 inset-x-0 flex justify-center px-4 z-30 pointer-events-none">
           <div
             role="alert"
             className="bg-black/80 border border-destructive/25 text-destructive px-4 py-3 rounded-lg flex items-center gap-3 flex-wrap max-w-[90vw] sm:max-w-md backdrop-blur-md pointer-events-auto shadow-lg"
           >
             <AlertCircle className="w-4 h-4 shrink-0" aria-hidden="true" />
-            <span className="text-xs font-medium min-w-0 flex-1">{errorMsg}</span>
+            <span className="text-xs font-medium min-w-0 flex-1">{alertMsg}</span>
             <Button size="sm" variant="outline" onClick={handleResync} className="text-xs ml-2 border-destructive/20">
               <RefreshCw className="w-3 h-3" />
               <span>Retry</span>

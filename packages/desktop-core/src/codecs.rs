@@ -63,6 +63,25 @@ pub fn recommend_codec(codecs: &[CodecInfo]) -> Vec<CodecInfo> {
     result
 }
 
+/// The codec to stream: the chosen one, unless a viewer reported it cannot play it. Then the
+/// first codec every browser plays that this machine can encode: hardware H.264, VP8, H.264.
+#[must_use]
+pub fn stream_codec(chosen: &str, available: &[CodecInfo], unplayable: &[String]) -> String {
+    let playable = |codec: &str| !unplayable.iter().any(|u| u == codec);
+    if playable(chosen) {
+        return chosen.into();
+    }
+    [("h264", true), ("vp8", false), ("h264", false)]
+        .into_iter()
+        .filter(|(codec, _)| playable(codec))
+        .find(|(codec, hardware)| {
+            available
+                .iter()
+                .any(|c| c.codec == *codec && (c.hardware || !hardware))
+        })
+        .map_or_else(|| chosen.into(), |(codec, _)| codec.into())
+}
+
 /// Human label for a codec mime type such as `video/VP8` or a bare id.
 #[must_use]
 pub fn codec_label(mime: &str) -> String {
@@ -136,6 +155,24 @@ mod tests {
         let fallback = recommend_codec(&[info("h264", false), info("vp9", false)]);
         assert_eq!(fallback[0].codec, "h264");
         assert!(recommend_codec(&[]).is_empty());
+    }
+
+    #[test]
+    fn falls_back_only_from_an_unplayable_codec() {
+        let codecs = [info("av1", true), info("h264", false), info("vp8", false)];
+        let none: [String; 0] = [];
+        assert_eq!(stream_codec("av1", &codecs, &none), "av1");
+        assert_eq!(stream_codec("av1", &codecs, &["av1".into()]), "vp8");
+        let hardware = [info("av1", true), info("h264", true), info("vp8", false)];
+        assert_eq!(stream_codec("av1", &hardware, &["av1".into()]), "h264");
+        assert_eq!(
+            stream_codec("av1", &codecs, &["av1".into(), "vp8".into()]),
+            "h264"
+        );
+        assert_eq!(
+            stream_codec("av1", &[info("av1", true)], &["av1".into()]),
+            "av1"
+        );
     }
 
     #[test]

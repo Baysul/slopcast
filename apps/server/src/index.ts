@@ -43,6 +43,15 @@ const presenterTokenLimiter = rateLimit({
   windowMs: 60_000,
 });
 
+// A viewer reports each codec it cannot play once per connection.
+const codecReportLimiter = rateLimit({
+  legacyHeaders: false,
+  limit: 10,
+  message: { error: 'Too many codec reports, please try again later' },
+  standardHeaders: true,
+  windowMs: 60_000,
+});
+
 const allowedOrigins = new Set([
   config.websiteUrl,
   'http://localhost:3000',
@@ -69,6 +78,7 @@ app.post('/api/rooms', roomCreateLimiter);
 app.use('/api/rooms/:code/token', spectatorTokenLimiter);
 app.use('/api/rooms/:code/spectators', spectatorCountLimiter);
 app.use('/api/rooms/:code/presenter-token', presenterTokenLimiter);
+app.use('/api/rooms/:code/unplayable-codec', codecReportLimiter);
 let livekitClientUrl = process.env.LIVEKIT_CLIENT_URL;
 if (livekitClientUrl === '') {
   livekitClientUrl = undefined;

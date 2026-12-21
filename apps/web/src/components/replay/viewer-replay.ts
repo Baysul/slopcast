@@ -2,7 +2,6 @@ import { ReplayMediaBuffer } from './replay-media-buffer';
 import type { BufferedRange } from './replay-media-buffer';
 import { createBrowserReplayOwnership } from './replay-ownership';
 import type { ReplayOwnership, ReplayOwnershipState } from './replay-ownership';
-import { ReplayStore } from './replay-store';
 
 export const REPLAY_DEFAULT_SECONDS = 120;
 export const REPLAY_MAX_SECONDS = 300;
@@ -10,6 +9,8 @@ export const REPLAY_STEP_SECONDS = 30;
 export const REPLAY_LIVE_TOLERANCE_SECONDS = 2;
 
 const REPLAY_PREFERENCE_KEY = 'slopcast.replayWindowSeconds';
+// Older versions also wrote every replay chunk here but never read them back.
+const LEGACY_REPLAY_DATABASE = 'slopcast-viewer-replay';
 const RECORDING_CHUNK_MS = 2000;
 const RECORDING_CHUNK_SECONDS = RECORDING_CHUNK_MS / 1000;
 const THUMBNAIL_INTERVAL_SECONDS = 5;
@@ -100,9 +101,6 @@ const replaySupportFailure = (stream: MediaStream): string | null => {
   if (!('MediaSource' in window)) {
     return 'MediaSource is unavailable';
   }
-  if (!('indexedDB' in window)) {
-    return 'IndexedDB is unavailable';
-  }
   const mimeType = findReplayMimeType(stream);
   if (mimeType === null || mimeType === '') {
     return 'No recording format is supported by both MediaRecorder and MediaSource';
@@ -111,15 +109,17 @@ const replaySupportFailure = (stream: MediaStream): string | null => {
   return null;
 };
 
-const parseStorageWriteFailure = (cause: unknown): 'quota' | Error => {
-  if (cause instanceof DOMException && cause.name === 'QuotaExceededError') {
-    return 'quota';
+let legacyReplaysDiscarded = false;
+const discardLegacyReplays = (): void => {
+  if (legacyReplaysDiscarded) {
+    return;
   }
-  if (cause instanceof Error) {
-    return cause;
+  legacyReplaysDiscarded = true;
+  try {
+    indexedDB.deleteDatabase(LEGACY_REPLAY_DATABASE);
+  } catch (error) {
+    console.info('[Replay] Old replay storage could not be removed:', error);
   }
-
-  return new Error('Browser storage rejected a replay chunk');
 };
 
 const createThumbnailBlob = async (video: HTMLVideoElement): Promise<Blob> => {
@@ -199,15 +199,12 @@ export class ViewerReplay {
   private stream: MediaStream | null = null;
   private recorder: MediaRecorder | null = null;
   private mediaBuffer: ReplayMediaBuffer | null = null;
-  private store: ReplayStore | null = null;
   private thumbnailEpoch = 0;
   private thumbnailCaptureEpoch: number | null = null;
   private thumbnailCaptureFailed = false;
   private lastThumbnailAt = 0;
   private thumbnails: ReplayThumbnail[] = [];
   private writeQueue: Promise<void> = Promise.resolve();
-  private sequence = 0;
-  private previousChunkEnd = 0;
   private generation = 0;
   private readonly states = new Set<'destroyed' | 'ending'>();
   private readonly ownership: ReplayOwnership;
@@ -251,7 +248,7 @@ export class ViewerReplay {
       unavailableReason: null,
     });
 
-    await this.clearSession();
+    this.clearSession();
     if (this.states.has('destroyed') || generation !== this.generation) {
       return;
     }
@@ -310,7 +307,6 @@ export class ViewerReplay {
       this.stopRecording();
       this.mediaBuffer?.destroy();
       this.mediaBuffer = null;
-      this.clearStoredMedia();
       this.resetThumbnailCapture();
       this.releaseThumbnails();
       this.ownership.release();
@@ -432,7 +428,6 @@ export class ViewerReplay {
     this.replayVideo.removeEventListener('ended', this.handleReplayEnded);
     this.resetThumbnailCapture();
     this.releaseThumbnails();
-    this.clearStoredMedia();
     this.ownership.destroy();
   }
 
@@ -453,23 +448,7 @@ export class ViewerReplay {
       return;
     }
 
-    const sessionId = crypto.randomUUID();
-    let store: ReplayStore | undefined = undefined;
-    try {
-      store = await ReplayStore.create(sessionId);
-    } catch (error) {
-      this.markUnavailable(
-        `IndexedDB initialization failed: ${error instanceof Error ? error.message : String(error)}`,
-      );
-      return;
-    }
-    if (this.states.has('destroyed') || generation !== this.generation || this.stream !== stream) {
-      await store.clear();
-      store.close();
-      return;
-    }
-
-    this.store = store;
+    discardLegacyReplays();
     this.resetThumbnailCapture();
     this.mediaBuffer = new ReplayMediaBuffer({
       mimeType,
@@ -500,14 +479,13 @@ export class ViewerReplay {
     }
 
     const blob = event.data;
-    const sequence = this.sequence++;
     const { generation } = this;
     this.writeQueue = this.writeQueue
       .then(async () => {
         if (generation !== this.generation) {
           return;
         }
-        await this.appendAndStoreChunk(blob, sequence);
+        await this.appendChunk(blob);
       })
       .catch((error) => {
         if (generation !== this.generation) {
@@ -545,10 +523,9 @@ export class ViewerReplay {
       });
   };
 
-  private async appendAndStoreChunk(blob: Blob, sequence: number): Promise<void> {
+  private async appendChunk(blob: Blob): Promise<void> {
     const { mediaBuffer } = this;
-    const { store } = this;
-    if (!mediaBuffer || !store) {
+    if (!mediaBuffer) {
       return;
     }
 
@@ -558,48 +535,8 @@ export class ViewerReplay {
       return;
     }
 
-    const startedAt = Math.max(range.start, this.previousChunkEnd);
-    const endedAt = range.end;
-    this.previousChunkEnd = endedAt;
-
-    this.captureThumbnail(endedAt, range.start);
-    await this.storeChunkWithFallback(store, { blob, endedAt, sequence, startedAt });
-    await store.prune(Math.max(0, endedAt - this.snapshot.effectiveWindowSeconds));
+    this.captureThumbnail(range.end, range.start);
     this.pruneThumbnails(range.start);
-  }
-
-  private async storeChunkWithFallback(
-    store: ReplayStore,
-    chunk: { sequence: number; startedAt: number; endedAt: number; blob: Blob },
-  ): Promise<void> {
-    try {
-      await store.putChunk(chunk);
-      return;
-    } catch (error) {
-      const failure = parseStorageWriteFailure(error);
-      if (failure !== 'quota') {
-        throw failure;
-      }
-    }
-
-    const retryWithReducedWindow = async (window: number | null): Promise<void> => {
-      if (window === null) {
-        throw new Error('Browser storage cannot retain a replay chunk');
-      }
-      await store.prune(Math.max(0, chunk.endedAt - window));
-      try {
-        await store.putChunk(chunk);
-        return;
-      } catch (error) {
-        const failure = parseStorageWriteFailure(error);
-        if (failure !== 'quota') {
-          throw failure;
-        }
-      }
-      await retryWithReducedWindow(this.reduceEffectiveWindow());
-    };
-
-    await retryWithReducedWindow(this.reduceEffectiveWindow());
   }
 
   private readonly handleRangeChange = (range: BufferedRange | null): void => {
@@ -707,16 +644,11 @@ export class ViewerReplay {
 
   private pruneToWindow(): void {
     const { range } = this.snapshot;
-    const { store } = this;
-    if (!range || !store || this.snapshot.effectiveWindowSeconds <= 0) {
+    if (!range || this.snapshot.effectiveWindowSeconds <= 0) {
       return;
     }
 
-    const cutoff = Math.max(0, range.end - this.snapshot.effectiveWindowSeconds);
-    store.prune(cutoff).catch((error) => {
-      console.warn('[Replay] Could not apply the shorter replay window:', error);
-    });
-    this.pruneThumbnails(cutoff);
+    this.pruneThumbnails(Math.max(0, range.end - this.snapshot.effectiveWindowSeconds));
   }
 
   private pruneThumbnails(cutoff: number): void {
@@ -782,7 +714,6 @@ export class ViewerReplay {
     this.mediaBuffer = null;
     this.resetThumbnailCapture();
     this.releaseThumbnails();
-    this.clearStoredMedia();
     this.ownership.release();
     this.update({
       availability: 'unavailable',
@@ -800,23 +731,6 @@ export class ViewerReplay {
       URL.revokeObjectURL(thumbnail.url);
     }
     this.thumbnails = [];
-  }
-
-  private clearStoredMedia(): void {
-    const { store } = this;
-    this.store = null;
-    if (!store) {
-      return;
-    }
-
-    store
-      .clear()
-      .catch((error) => {
-        console.warn('[Replay] Failed to clear temporary replay media:', error);
-      })
-      .finally(() => {
-        store.close();
-      });
   }
 
   private readonly handleOwnershipChange = (state: ReplayOwnershipState): void => {
@@ -844,7 +758,7 @@ export class ViewerReplay {
     }
   };
 
-  private async clearSession(): Promise<void> {
+  private clearSession(): void {
     this.stopRecording();
     this.mediaBuffer?.destroy();
     this.mediaBuffer = null;
@@ -852,20 +766,6 @@ export class ViewerReplay {
     this.resetThumbnailCapture();
     this.releaseThumbnails();
 
-    const { store } = this;
-    this.store = null;
-    if (store) {
-      try {
-        await store.clear();
-      } catch (error) {
-        console.warn('[Replay] Failed to clear the previous share interval:', error);
-      } finally {
-        store.close();
-      }
-    }
-
-    this.sequence = 0;
-    this.previousChunkEnd = 0;
     this.writeQueue = Promise.resolve();
   }
 

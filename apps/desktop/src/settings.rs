@@ -1,11 +1,11 @@
 //! Native settings window observing the same presenter as the main window.
 
-use crate::app::PresenterApp;
+use crate::app::{PresenterApp, SUCCESS};
 use crate::ui::{self, button};
 use desktop_core::preferences::{
     ACTIONS, AppearanceMode, ColorTheme, DesktopPreferences, FontFamily,
 };
-use desktop_core::presenter::{Command, Snapshot};
+use desktop_core::presenter::{Command, EndpointAvailability, Snapshot};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::IndexPath;
 use gpui_kit::component::button::ButtonVariants;
@@ -110,6 +110,12 @@ impl SettingsView {
         let bitrate_input = bitrate.clone();
         let mut selects = BTreeMap::new();
         let mut controls = Vec::new();
+        controls.push(cx.subscribe(&endpoint, |this, input, event, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                let endpoint = input.read(cx).value().to_string();
+                this.dispatch(Command::ValidateEndpointDraft(endpoint), cx);
+            }
+        }));
         controls.push(cx.subscribe(&bitrate_input, |this, input, event, cx| {
             if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. })
                 && !this.view.settings.auto_bitrate
@@ -324,6 +330,51 @@ impl SettingsView {
         self.dispatch(Command::UpdateStreamSettings(changes), cx);
     }
 
+    /// The last check from Settings, or else the background check of the endpoint in use.
+    fn endpoint_status(&self, cx: &App) -> Vec<AnyElement> {
+        let view = &self.view;
+        let (availability, message, warning) = match &view.endpoint_draft {
+            Some(draft) => (
+                draft.availability,
+                draft.message.clone(),
+                draft.warning.clone(),
+            ),
+            None => {
+                let pending = view.settings.pending_api_endpoint.is_some()
+                    && view.endpoint.target == view.settings.pending_api_endpoint;
+                let message = view.endpoint.message.clone().or_else(|| {
+                    pending.then(|| desktop_core::presenter::ENDPOINT_APPLIES_LATER.into())
+                });
+                (
+                    view.endpoint.availability,
+                    message,
+                    view.endpoint.warning.clone(),
+                )
+            }
+        };
+        let line = |text: String, color: Hsla| {
+            div()
+                .text_sm()
+                .line_height(relative(1.625))
+                .text_color(color)
+                .child(text)
+                .into_any_element()
+        };
+        let status = match availability {
+            EndpointAvailability::Typing => None,
+            EndpointAvailability::Checking => Some(ui::body("Checking endpoint…", cx)),
+            EndpointAvailability::Healthy => Some(line(
+                message.unwrap_or_else(|| "Connected.".into()),
+                SUCCESS,
+            )),
+            EndpointAvailability::Error => message.map(|text| line(text, cx.theme().danger)),
+        };
+        let warning = warning
+            .filter(|_| availability == EndpointAvailability::Healthy)
+            .map(|text| line(text, cx.theme().warning));
+        status.into_iter().chain(warning).collect()
+    }
+
     fn stream(&self, cx: &mut Context<Self>) -> AnyElement {
         let field = |key: &'static str, title: &'static str| {
             div()
@@ -369,7 +420,7 @@ impl SettingsView {
                         let endpoint = this.endpoint.read(cx).value().to_string(); this.dispatch(Command::ValidateEndpointDraft(endpoint), cx);
                     })))
                     .child(button("reset-endpoint", "Use default").ghost().on_click(cx.listener(|this, _, _, cx| this.dispatch(Command::EndpointReset, cx))))))
-            .children(self.view.endpoint_draft.as_ref().and_then(|draft| draft.message.clone()).or(self.view.endpoint.message.clone()).map(|message| ui::body(message, cx)));
+            .children(self.endpoint_status(cx));
         if let Some(candidate) = &self.view.endpoint_switch_candidate {
             block = block
                 .child(ui::body(

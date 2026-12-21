@@ -10,6 +10,10 @@ export interface AppConfig {
 
 export const ROOM_CODE_RE = /^[a-z]{3}-[0-9]{3}-[a-z]{3}$/u;
 
+// The server's presenter API version. The desktop app warns when it differs from its own,
+// So bump this and `desktop_core::api::API_VERSION` together when the API changes.
+export const API_VERSION = 1;
+
 export const normalizeLivekitUrl = (url: string, pageIsHttps: boolean): string => {
   if (pageIsHttps && url.startsWith('ws://')) {
     return `wss://${url.slice('ws://'.length)}`;

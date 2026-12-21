@@ -89,14 +89,37 @@ pub struct EndpointHealth {
     pub availability: EndpointAvailability,
     pub healthy: bool,
     pub message: Option<String>,
+    /// Set when the healthy server's API version differs from this app's.
+    pub warning: Option<String>,
 }
 
-/// The Settings field's own edit, while it differs from the active or pending endpoint.
+/// The Settings status for a server that takes over when the open room closes.
+pub const ENDPOINT_APPLIES_LATER: &str =
+    "Connected. Slopcast switches to this server when the room closes.";
+const ENDPOINT_APPLIED: &str = "Connected. Slopcast now uses this server.";
+const ENDPOINT_CURRENT: &str = "Connected. Slopcast already uses this server.";
+
+/// What a healthy endpoint check led to.
+enum Validated {
+    /// It is the endpoint in use.
+    Current,
+    /// It replaces the one in use when the room closes.
+    Deferred,
+    /// It is now the endpoint in use.
+    Applied,
+    /// A room is open, so the person chooses whether to replace it.
+    NeedsChoice,
+}
+
+/// The last endpoint checked from Settings, and what came of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EndpointDraft {
     pub text: String,
     pub availability: EndpointAvailability,
+    /// The error, or what a healthy check changed.
     pub message: Option<String>,
+    /// Set when the checked server's API version differs from this app's.
+    pub warning: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -257,6 +280,7 @@ pub enum Command {
 pub enum NoticeLevel {
     Info,
     Success,
+    Warning,
     Error,
 }
 
@@ -316,6 +340,8 @@ struct Private {
     announced_loss: bool,
     replacement: Option<Replacement>,
     endpoint_revision: u32,
+    /// The last API version warning shown, so a re-check does not repeat it.
+    noticed_api_warning: Option<String>,
     selected_source: Option<SourceSelection>,
     tray_share: bool,
     stop_busy: bool,
@@ -323,6 +349,8 @@ struct Private {
     active_audio: Option<i32>,
     live_config_key: Option<ConfigKey>,
     active_codec: String,
+    /// Codecs a viewer in this room could not play; the stream avoids them.
+    unplayable_codecs: Vec<String>,
     telemetry: Option<TelemetryTracker>,
     config_endpoint: String,
     main_visible: bool,
@@ -352,6 +380,7 @@ impl Private {
         self.lost_since = None;
         self.announced_loss = false;
         self.view.room = None;
+        self.unplayable_codecs.clear();
     }
 
     fn stop_telemetry(&mut self) {
@@ -359,10 +388,19 @@ impl Private {
         self.view.telemetry = StreamTelemetry::default();
     }
 
+    /// The codec actually streamed; see [`codecs::stream_codec`].
+    fn stream_codec(&self) -> String {
+        codecs::stream_codec(
+            &self.view.settings.video_codec,
+            &self.view.codecs,
+            &self.unplayable_codecs,
+        )
+    }
+
     fn effective_bitrate(&self) -> f64 {
         let s = &self.view.settings;
         if s.auto_bitrate {
-            recommend_bitrate_cap(&s.video_codec, &s.resolution, s.fps, "static")
+            recommend_bitrate_cap(&self.stream_codec(), &s.resolution, s.fps, "static")
         } else {
             s.bitrate_limit
         }
@@ -379,7 +417,7 @@ impl Private {
         ConfigKey {
             auto: s.auto_bitrate,
             bitrate: self.effective_bitrate().round() as u64,
-            codec: s.video_codec.clone(),
+            codec: self.stream_codec(),
             fps: (s.fps * 1000.0).round() as u64,
             width,
             height,
@@ -387,7 +425,9 @@ impl Private {
     }
 
     fn capture_config(&self) -> native_livekit::CaptureConfig {
-        media::capture_config(&self.view.settings, self.effective_bitrate())
+        let mut config = media::capture_config(&self.view.settings, self.effective_bitrate());
+        config.video_codec = Some(self.stream_codec());
+        config
     }
 
     fn tick_inputs(&self) -> TickInputs {
@@ -544,6 +584,7 @@ impl Presenter {
             announced_loss: false,
             replacement: None,
             endpoint_revision: 0,
+            noticed_api_warning: None,
             selected_source: None,
             tray_share: false,
             stop_busy: false,
@@ -551,6 +592,7 @@ impl Presenter {
             active_audio: None,
             live_config_key: None,
             active_codec: String::new(),
+            unplayable_codecs: Vec::new(),
             telemetry: None,
             config_endpoint: options.config.api_endpoint.clone(),
             main_visible: true,
@@ -944,6 +986,7 @@ impl Inner {
                         text,
                         availability: EndpointAvailability::Typing,
                         message: None,
+                        warning: None,
                     });
                 });
             }
@@ -963,6 +1006,7 @@ impl Inner {
                     let Some(candidate) = p.view.endpoint_switch_candidate.take() else {
                         return false;
                     };
+                    Self::report_draft(p, &candidate, ENDPOINT_APPLIES_LATER);
                     p.view.settings.pending_api_endpoint = Some(candidate);
                     true
                 });
@@ -1154,17 +1198,26 @@ impl Inner {
     }
 
     async fn poll_room(self: &Arc<Self>, room: &PreparedRoom, generation: u64) {
-        let spectators = self.api.spectator_count(room).await;
+        let status = self.api.room_status(room).await;
         let connected = blocking(native_livekit::is_livekit_room_connected)
             .await
             .unwrap_or(false);
+        let mut codec_changed = false;
         let check_session = self.update(|p| {
             if p.room_generation != generation || p.view.closing_room {
                 return false;
             }
-            if let (Some(count), Some(view)) = (spectators, p.view.room.as_mut()) {
-                view.spectators = count;
-                p.view.telemetry.spectator_count = count;
+            if let Some(status) = status {
+                if let Some(view) = p.view.room.as_mut() {
+                    view.spectators = status.spectators;
+                    p.view.telemetry.spectator_count = status.spectators;
+                }
+                if p.unplayable_codecs != status.unplayable_codecs {
+                    let before = p.stream_codec();
+                    p.unplayable_codecs = status.unplayable_codecs;
+                    p.view.effective_bitrate = p.effective_bitrate();
+                    codec_changed = before != p.stream_codec();
+                }
             }
             if connected {
                 p.saw_connected = true;
@@ -1184,6 +1237,9 @@ impl Inner {
             }
             p.saw_connected
         });
+        if codec_changed {
+            self.schedule_live_update();
+        }
         if !check_session {
             return;
         }
@@ -1385,6 +1441,7 @@ impl Inner {
         };
         let finish = |p: &mut Private, pending: Option<&String>| {
             if let Some(pending) = pending {
+                Self::report_draft(p, pending, ENDPOINT_APPLIES_LATER);
                 p.view.settings.pending_api_endpoint = Some(pending.clone());
             }
             p.view.endpoint_switch_candidate = None;
@@ -1525,7 +1582,13 @@ impl Inner {
             return;
         }
         let session = self.next_session();
-        let (config, source) = self.read(|p| (p.capture_config(), p.selected_source));
+        let (config, source, published) = self.read(|p| {
+            (
+                p.capture_config(),
+                p.selected_source,
+                (p.config_key(), p.stream_codec()),
+            )
+        });
         let result = blocking(move || media::start_combined(config, source))
             .await
             .and_then(|r| r);
@@ -1545,7 +1608,7 @@ impl Inner {
             self.cleanup_failed_share().await;
             return;
         }
-        self.activate_live(session).await;
+        self.activate_live(session, published).await;
     }
 
     // ----- Capture -------------------------------------------------------------------------
@@ -1673,7 +1736,13 @@ impl Inner {
         if self.session() != session {
             return Ok(());
         }
-        let (config, source) = self.read(|p| (p.capture_config(), p.selected_source));
+        let (config, source, published) = self.read(|p| {
+            (
+                p.capture_config(),
+                p.selected_source,
+                (p.config_key(), p.stream_codec()),
+            )
+        });
         if let Err(error) = blocking(move || media::go_live(config, source))
             .await
             .and_then(|r| r)
@@ -1685,11 +1754,12 @@ impl Inner {
             self.cleanup_failed_share().await;
             return Ok(());
         }
-        self.activate_live(session).await;
+        self.activate_live(session, published).await;
         Ok(())
     }
 
-    async fn activate_live(self: &Arc<Self>, session: u64) {
+    /// `published` is the config key and codec the encoder was started with.
+    async fn activate_live(self: &Arc<Self>, session: u64, published: (ConfigKey, String)) {
         if self.session() != session {
             return;
         }
@@ -1701,14 +1771,17 @@ impl Inner {
         if self.session() != session {
             return;
         }
+        let (key, codec) = published;
         self.update(|p| {
-            p.active_codec = p.view.settings.video_codec.clone();
-            p.live_config_key = Some(p.config_key());
+            p.active_codec = codec;
+            p.live_config_key = Some(key);
             p.view.capture = CaptureStage::Live;
             let tracker = TelemetryTracker::start(p.tick_inputs());
             p.view.telemetry = tracker.current().clone();
             p.telemetry = Some(tracker);
         });
+        // Settings or a viewer's codec report may have changed while going live.
+        self.schedule_live_update();
         self.notice(
             NoticeLevel::Success,
             NoticeScope::Main,
@@ -2133,11 +2206,21 @@ impl Inner {
         p.view.settings.api_endpoint = endpoint.into();
         p.view.settings.api_endpoint_is_custom = true;
         p.view.settings.pending_api_endpoint = None;
-        p.view.endpoint_draft = None;
+        Self::report_draft(p, endpoint, ENDPOINT_APPLIED);
         p.view.endpoint.target = Some(endpoint.into());
         p.view.endpoint.availability = EndpointAvailability::Healthy;
         p.view.endpoint.healthy = true;
         p.view.endpoint.message = None;
+        p.view.endpoint.warning = None;
+    }
+
+    /// Updates the Settings status line when it shows a healthy check of `endpoint`.
+    fn report_draft(p: &mut Private, endpoint: &str, message: &str) {
+        if let Some(draft) = p.view.endpoint_draft.as_mut().filter(|draft| {
+            draft.text == endpoint && draft.availability == EndpointAvailability::Healthy
+        }) {
+            draft.message = Some(message.into());
+        }
     }
 
     async fn persist_endpoint_fields(&self) {
@@ -2191,6 +2274,7 @@ impl Inner {
                     availability: EndpointAvailability::Checking,
                     healthy: false,
                     message: None,
+                    warning: None,
                 };
                 target
             });
@@ -2199,10 +2283,14 @@ impl Inner {
                 return;
             }
             let validated = inner.update(|p| match result {
-                Ok(endpoint) => {
+                Ok(healthy) => {
                     p.view.endpoint.availability = EndpointAvailability::Healthy;
                     p.view.endpoint.healthy = true;
-                    Some(endpoint)
+                    p.view.endpoint.warning.clone_from(&healthy.warning);
+                    let new_warning = healthy.warning.as_ref() != p.noticed_api_warning.as_ref();
+                    p.noticed_api_warning.clone_from(&healthy.warning);
+                    let notice = healthy.warning.filter(|_| new_warning);
+                    Some((healthy.url, notice))
                 }
                 Err(failure) => {
                     p.view.endpoint.availability = EndpointAvailability::Error;
@@ -2210,7 +2298,15 @@ impl Inner {
                     None
                 }
             });
-            if let Some(endpoint) = validated {
+            if let Some((endpoint, notice)) = validated {
+                if let Some(warning) = notice {
+                    inner.notice(
+                        NoticeLevel::Warning,
+                        NoticeScope::Main,
+                        "Server version mismatch",
+                        &warning,
+                    );
+                }
                 inner.endpoint_validated(endpoint).await;
             }
         });
@@ -2223,6 +2319,7 @@ impl Inner {
                 text: text.clone(),
                 availability: EndpointAvailability::Checking,
                 message: None,
+                warning: None,
             });
         });
         let result = self.api.check_endpoint(&text).await;
@@ -2230,15 +2327,28 @@ impl Inner {
             return;
         }
         match result {
-            Ok(endpoint) => {
+            Ok(healthy) => {
                 self.update(|p| {
+                    if healthy.url == p.view.settings.api_endpoint {
+                        p.view.endpoint.warning.clone_from(&healthy.warning);
+                        p.noticed_api_warning.clone_from(&healthy.warning);
+                    }
                     p.view.endpoint_draft = Some(EndpointDraft {
-                        text: endpoint.clone(),
+                        text: healthy.url.clone(),
                         availability: EndpointAvailability::Healthy,
                         message: None,
+                        warning: healthy.warning,
                     });
                 });
-                self.endpoint_validated(endpoint).await;
+                // Applying reports itself, and a switch that needs a choice shows the choice.
+                let status = match self.endpoint_validated(healthy.url.clone()).await {
+                    Validated::Current => ENDPOINT_CURRENT,
+                    Validated::Deferred => ENDPOINT_APPLIES_LATER,
+                    Validated::Applied | Validated::NeedsChoice => return,
+                };
+                if self.draft_check.load(Ordering::Acquire) == generation {
+                    self.update(|p| Self::report_draft(p, &healthy.url, status));
+                }
             }
             Err(failure) => self.update(|p| {
                 if let Some(draft) = p.view.endpoint_draft.as_mut() {
@@ -2250,13 +2360,8 @@ impl Inner {
     }
 
     /// A healthy endpoint was confirmed, either the current target or a Settings edit.
-    async fn endpoint_validated(&self, endpoint: String) {
-        enum Outcome {
-            Nothing,
-            Persist,
-            Confirm,
-        }
-        let outcome = self.update(|p| {
+    async fn endpoint_validated(&self, endpoint: String) -> Validated {
+        let (outcome, persist) = self.update(|p| {
             let has_room = p.room.is_some();
             let has_replacement = p.replacement.is_some();
             if endpoint == p.view.settings.api_endpoint {
@@ -2264,28 +2369,28 @@ impl Inner {
                 p.view.endpoint.availability = EndpointAvailability::Healthy;
                 p.view.endpoint.healthy = true;
                 if has_room || p.view.settings.pending_api_endpoint.is_none() {
-                    return Outcome::Nothing;
+                    return (Validated::Current, false);
                 }
                 p.view.settings.pending_api_endpoint = None;
-                return Outcome::Persist;
+                return (Validated::Current, true);
             }
             if p.view.settings.pending_api_endpoint.as_ref() == Some(&endpoint)
                 && (has_room || has_replacement)
             {
-                return Outcome::Nothing;
+                return (Validated::Deferred, false);
             }
             if !has_room && !has_replacement {
                 Self::activate_endpoint(p, &endpoint);
-                return Outcome::Persist;
+                return (Validated::Applied, true);
             }
+            // Settings asks whether to replace the room, next to the field.
             p.view.endpoint_switch_candidate = Some(endpoint.clone());
-            Outcome::Confirm
+            (Validated::NeedsChoice, false)
         });
-        match outcome {
-            Outcome::Nothing => {}
-            Outcome::Persist => self.persist_endpoint_fields().await,
-            Outcome::Confirm => self.emit(Event::ShowMain),
+        if persist {
+            self.persist_endpoint_fields().await;
         }
+        outcome
     }
 
     async fn update_stream_settings(self: &Arc<Self>, changes: Map<String, Value>) {
@@ -2368,11 +2473,20 @@ impl Inner {
             });
             log::info!("[Presenter] Live encoder update: {summary}");
             if previous_codec != codec {
+                let message = if inner.read(|p| p.unplayable_codecs.contains(&previous_codec)) {
+                    format!(
+                        "A viewer couldn't play {}, so the stream switched to {}.",
+                        codecs::codec_label(&previous_codec),
+                        codecs::codec_label(&codec)
+                    )
+                } else {
+                    format!("Switched video codec to {}", codecs::codec_label(&codec))
+                };
                 inner.notice(
                     NoticeLevel::Info,
                     NoticeScope::Main,
                     "Video codec updated",
-                    &format!("Switched video codec to {}", codecs::codec_label(&codec)),
+                    &message,
                 );
             }
         });

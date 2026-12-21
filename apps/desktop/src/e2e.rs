@@ -64,10 +64,11 @@ pub fn record_frame(frame: &desktop_core::media::PreviewFrame) {
         let x = ((bar as u32 * 2 + 1) * frame.width / 16).min(frame.width.saturating_sub(1));
         let y = frame.height * 3 / 4;
         let offset = ((y * frame.width + x) * 4) as usize;
+        // The trip through I420 shifts pure colours by a few steps (blue comes back as 248).
         frame.bgra.get(offset..offset + 3).is_some_and(|bgra| {
-            (i16::from(bgra[2]) - rgb[0]).abs() <= 6
-                && (i16::from(bgra[1]) - rgb[1]).abs() <= 6
-                && (i16::from(bgra[0]) - rgb[2]).abs() <= 6
+            (i16::from(bgra[2]) - rgb[0]).abs() <= 10
+                && (i16::from(bgra[1]) - rgb[1]).abs() <= 10
+                && (i16::from(bgra[0]) - rgb[2]).abs() <= 10
         })
     });
     COLORS.store(valid, Ordering::Relaxed);
@@ -228,6 +229,10 @@ async fn run(
     })
     .await?;
     wait(client, "healthy endpoint", 10, |s| s.can_create_room()).await?;
+    // The test server is built from the same tree, so any API version warning means drift.
+    if let Some(warning) = client.snapshot().endpoint.warning {
+        return Err(format!("API version mismatch: {warning}"));
+    }
     client.dispatch(Command::CreateRoom);
     wait(client, "prepared room", 30, |s| s.room.is_some()).await?;
     let room = client.snapshot().room.ok_or("Room disappeared")?;

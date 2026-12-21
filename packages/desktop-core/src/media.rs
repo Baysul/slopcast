@@ -46,25 +46,27 @@ pub struct PreviewFrame {
 
 const HEADER_BYTES: usize = 16;
 
-/// Parses the native preview payload: a 16-byte little-endian header (u64 timestamp,
-/// u32 width, u32 height) followed by `width * height` BGRA pixels.
+/// Parses the native preview payload: `width * height` BGRA pixels followed by a 16-byte
+/// little-endian header (u64 timestamp, u32 width, u32 height). The header is last so it can be
+/// cut off without moving the pixels.
 #[must_use]
 pub fn parse_preview_payload(mut payload: Vec<u8>) -> Option<PreviewFrame> {
-    if payload.len() <= HEADER_BYTES {
-        return None;
-    }
-    let pts = u64::from_le_bytes(payload[0..8].try_into().ok()?);
-    let width = u32::from_le_bytes(payload[8..12].try_into().ok()?);
-    let height = u32::from_le_bytes(payload[12..16].try_into().ok()?);
+    let pixels = payload
+        .len()
+        .checked_sub(HEADER_BYTES)
+        .filter(|&len| len > 0)?;
+    let header = &payload[pixels..];
+    let pts = u64::from_le_bytes(header[0..8].try_into().ok()?);
+    let width = u32::from_le_bytes(header[8..12].try_into().ok()?);
+    let height = u32::from_le_bytes(header[12..16].try_into().ok()?);
     let expected = usize::try_from(width)
         .ok()?
         .checked_mul(usize::try_from(height).ok()?)?
-        .checked_mul(4)?
-        .checked_add(HEADER_BYTES)?;
-    if width == 0 || height == 0 || payload.len() != expected {
+        .checked_mul(4)?;
+    if width == 0 || height == 0 || pixels != expected {
         return None;
     }
-    payload.drain(..HEADER_BYTES);
+    payload.truncate(pixels);
     Some(PreviewFrame {
         pts_us: i64::try_from(pts).unwrap_or(i64::MAX),
         width,
@@ -560,14 +562,10 @@ mod tests {
     use super::*;
 
     fn payload(width: u32, height: u32, extra: usize) -> Vec<u8> {
-        let mut bytes = Vec::new();
+        let mut bytes = vec![7u8; (width * height * 4) as usize + extra];
         bytes.extend_from_slice(&42u64.to_le_bytes());
         bytes.extend_from_slice(&width.to_le_bytes());
         bytes.extend_from_slice(&height.to_le_bytes());
-        bytes.extend(std::iter::repeat_n(
-            7u8,
-            (width * height * 4) as usize + extra,
-        ));
         bytes
     }
 
@@ -585,8 +583,8 @@ mod tests {
         assert!(parse_preview_payload(payload(0, 3, 0)).is_none());
         assert!(parse_preview_payload(vec![0; 16]).is_none());
         let mut huge = payload(1, 1, 0);
-        huge[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
         huge[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+        huge[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(parse_preview_payload(huge).is_none());
     }
 
