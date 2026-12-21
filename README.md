@@ -27,11 +27,12 @@ pnpm install
 pnpm build:desktop
 ```
 
-Start a LiveKit server in its own terminal. The `--dev` flag uses the default key and secret that `slopcast.config.json` already expects:
+Start a LiveKit server in its own terminal. Stock LiveKit blocks AV1 for Firefox viewers, so build the patched image in `apps/livekit` first. The `--dev` flag uses the default key and secret that `slopcast.config.json` already expects:
 
 ```bash
+docker build -t slopcast/livekit apps/livekit
 docker run --rm -p 7880:7880 -p 7881:7881 -p 7882:7882/udp \
-  livekit/livekit-server --dev --bind 0.0.0.0
+  slopcast/livekit --dev --bind 0.0.0.0
 ```
 
 Start the API server, the web client, and the desktop app, each in its own terminal:
