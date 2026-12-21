@@ -2,7 +2,6 @@ use arc_swap::ArcSwapOption;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
 
 const AUDIO_QUEUE_CAPACITY: usize = 8;
 
@@ -276,7 +275,8 @@ fn start_audio_ring_with_capacity_and_generation(
                             spins += 1;
                             std::hint::spin_loop();
                         } else {
-                            thread::park_timeout(Duration::from_millis(2));
+                            // Producers and stop both unpark this thread.
+                            thread::park();
                             spins = 0;
                         }
                     }

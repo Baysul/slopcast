@@ -18,7 +18,8 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const METER_WAVE_COLUMNS: usize = 96;
+// The UI draws 48 min/max bars; more columns were computed and then cut off.
+const METER_WAVE_COLUMNS: usize = 48;
 const METER_WAVE_WINDOW: usize = 4096;
 const METER_WAVE_INTERVAL_MS: u64 = 33;
 const METER_DEFAULT_RATE: u32 = 48_000;
@@ -467,14 +468,16 @@ mod tests {
     )]
     fn decimate_wave_buckets_oversized_windows_with_div_ceil() {
         let mut wave = fresh_wave();
-        let samples = Vec::from_fn(191, |i| i as f32 / 191.0);
+        // One short of two samples per column, so the last column holds a single sample.
+        let count = METER_WAVE_COLUMNS * 2 - 1;
+        let samples = Vec::from_fn(count, |i| i as f32 / count as f32);
         decimate_wave(&samples, &mut wave);
         assert!((wave[0] - 0.0).abs() < f32::EPSILON);
-        assert!((wave[1] - 1.0 / 191.0).abs() < f32::EPSILON);
-        let last_min = wave[95 * 2];
-        let last_max = wave[95 * 2 + 1];
-        assert!((last_min - 190.0 / 191.0).abs() < f32::EPSILON);
-        assert!((last_max - 190.0 / 191.0).abs() < f32::EPSILON);
+        assert!((wave[1] - 1.0 / count as f32).abs() < f32::EPSILON);
+        let last = METER_WAVE_COLUMNS - 1;
+        let expected = (count - 1) as f32 / count as f32;
+        assert!((wave[last * 2] - expected).abs() < f32::EPSILON);
+        assert!((wave[last * 2 + 1] - expected).abs() < f32::EPSILON);
     }
 
     #[test]
@@ -485,8 +488,9 @@ mod tests {
         assert!((wave[9 * 2] - 1.0).abs() < f32::EPSILON);
         assert!(wave[10 * 2].abs() < f32::EPSILON);
         assert!(wave[10 * 2 + 1].abs() < f32::EPSILON);
-        assert!(wave[95 * 2].abs() < f32::EPSILON);
-        assert!(wave[95 * 2 + 1].abs() < f32::EPSILON);
+        let last = METER_WAVE_COLUMNS - 1;
+        assert!(wave[last * 2].abs() < f32::EPSILON);
+        assert!(wave[last * 2 + 1].abs() < f32::EPSILON);
     }
 
     #[test]
@@ -502,7 +506,7 @@ mod tests {
     #[test]
     fn decimate_wave_mixed_sign_keeps_raw_min_max() {
         let mut wave = fresh_wave();
-        let mut samples = vec![0.0; 192];
+        let mut samples = vec![0.0; METER_WAVE_COLUMNS * 2];
         samples[0] = -0.9;
         samples[1] = 0.4;
         samples[2] = -0.2;

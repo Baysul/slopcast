@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::CaptureConfig;
-use crate::frame_delivery::{VideoSample, trace_encoder_output, trace_frame};
+use crate::frame_delivery::{VideoSample, frame_trace_enabled, trace_encoder_output, trace_frame};
 
 pub(crate) const APPSRC_MAX_BUFFERS: u64 = 6;
 const GOP_SECONDS: u32 = 1;
@@ -318,15 +318,18 @@ impl VideoInput {
         self.appsrc
             .push_buffer(buffer)
             .map_err(|error| format!("GStreamer appsrc rejected an I420 frame: {error}"))?;
-        let queue_depth = self.appsrc_stats().level_buffers.unwrap_or(0) as usize;
-        trace_frame(
-            "appsrc-push",
-            sequence,
-            capture_pts_us,
-            queue_depth,
-            Some(pts_ns),
-            Some(duration_ns),
-        );
+        // Six property reads per frame, so only when tracing.
+        if frame_trace_enabled() {
+            let queue_depth = self.appsrc_stats().level_buffers.unwrap_or(0) as usize;
+            trace_frame(
+                "appsrc-push",
+                sequence,
+                capture_pts_us,
+                queue_depth,
+                Some(pts_ns),
+                Some(duration_ns),
+            );
+        }
 
         Ok(())
     }
@@ -737,6 +740,11 @@ fn configure_encoder(
         } else if codec == "vp8" {
             if encoder.find_property("cpu-used").is_some() {
                 encoder.set_property_from_str("cpu-used", "6");
+            }
+            // libvpx defaults to one thread. WebRTC uses up to 8 for HD.
+            if encoder.find_property("threads").is_some() {
+                let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+                encoder.set_property("threads", i32::try_from(threads).unwrap_or(1));
             }
             if encoder.find_property("dropframe-threshold").is_some() {
                 encoder.set_property("dropframe-threshold", 30_i32);

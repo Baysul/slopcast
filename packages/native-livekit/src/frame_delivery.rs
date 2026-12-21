@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, RwLock};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -16,6 +16,11 @@ use livekit::webrtc::prelude::{I420Buffer, VideoBuffer, VideoFrame, VideoRotatio
 
 static FRAME_TRACE_ENABLED: LazyLock<bool> =
     LazyLock::new(|| std::env::var_os("SLOPCAST_FRAME_TRACE").is_some());
+
+#[cfg(target_os = "linux")]
+pub(crate) fn frame_trace_enabled() -> bool {
+    *FRAME_TRACE_ENABLED
+}
 
 #[cfg(target_os = "linux")]
 const I420_FREELIST_CAP: usize = 24;
@@ -458,35 +463,60 @@ impl std::fmt::Display for DeliveryError {
 
 trait DeliveryClock: Send + Sync {
     fn now(&self) -> Duration;
-    fn wait_until(&self, deadline: Duration, stop: &AtomicBool);
+    /// How many times `wake` has been called.
+    fn wakes(&self) -> u64;
+    /// Sleeps until `deadline`, until `stop` is set, or until `wake` is called after `seen` wakes.
+    fn wait_until(&self, deadline: Duration, stop: &AtomicBool, seen: u64);
     fn wake(&self);
 }
 
-struct SystemClock(Instant);
+struct SystemClock {
+    start: Instant,
+    wakes: Mutex<u64>,
+    woken: Condvar,
+}
 
 impl SystemClock {
     fn new() -> Self {
-        Self(Instant::now())
+        Self {
+            start: Instant::now(),
+            wakes: Mutex::new(0),
+            woken: Condvar::new(),
+        }
     }
 }
 
 impl DeliveryClock for SystemClock {
     fn now(&self) -> Duration {
-        self.0.elapsed()
+        self.start.elapsed()
     }
 
-    fn wait_until(&self, deadline: Duration, stop: &AtomicBool) {
-        if stop.load(Ordering::Relaxed) {
+    fn wakes(&self) -> u64 {
+        self.wakes.lock().map_or(0, |wakes| *wakes)
+    }
+
+    fn wait_until(&self, deadline: Duration, stop: &AtomicBool, seen: u64) {
+        let Ok(mut wakes) = self.wakes.lock() else {
             return;
+        };
+        while *wakes == seen && !stop.load(Ordering::Relaxed) {
+            let remaining = deadline.saturating_sub(self.now());
+            if remaining.is_zero() {
+                return;
+            }
+            let Ok((next, _)) = self.woken.wait_timeout(wakes, remaining) else {
+                return;
+            };
+            wakes = next;
         }
-        thread::sleep(
-            deadline
-                .saturating_sub(self.now())
-                .min(Duration::from_millis(100)),
-        );
     }
 
-    fn wake(&self) {}
+    fn wake(&self) {
+        if let Ok(mut wakes) = self.wakes.lock() {
+            *wakes = wakes.wrapping_add(1);
+        }
+        self.woken.notify_all();
+    }
 }
 
 #[derive(Default)]
@@ -640,6 +670,10 @@ impl State {
             .pacer_max_depth
             .fetch_max(depth, Ordering::Relaxed);
         trace_frame("pacer-push", sequence, pts_us, queue.len(), None, None);
+    }
+
+    fn has_queued(&self) -> bool {
+        self.pacer.lock().is_ok_and(|queue| !queue.is_empty())
     }
 
     fn pop(&self) -> Option<QueuedSample> {
@@ -960,28 +994,38 @@ fn scale_buffer(mut buffer: I420Buffer, width: u32, height: u32) -> Result<I420B
     ))
 }
 
+/// Sends each captured frame as soon as it arrives, but never two within half a frame interval.
+/// When no frame comes, it repeats the last one: half an interval late after a real frame, so a
+/// slightly late capture is not mistaken for a still screen, then once per interval.
 fn run_delivery(state: &State) {
     let mut publication = PublicationState::default();
-    let mut next = state.clock.now();
+    let mut last_sent: Option<(Duration, bool)> = None;
     while !state.stop.load(Ordering::Relaxed) {
+        let seen = state.clock.wakes();
+        let binding = state.binding();
+        let fps = binding.target().map_or(PREVIEW_FALLBACK_FPS, |target| {
+            target.fps.clamp(1, PREVIEW_MAX_FPS)
+        });
+        let interval = frame_interval(fps);
         let now = state.clock.now();
-        if now >= next {
-            let binding = state.binding();
-            let fps = binding.target().map_or(PREVIEW_FALLBACK_FPS, |target| {
-                target.fps.clamp(1, PREVIEW_MAX_FPS)
-            });
-            let interval = frame_interval(fps);
-            match state.pop() {
-                Some(sample) => deliver_sample(state, &binding, &mut publication, sample),
-                None => deliver_keepalive(state, &binding, &mut publication),
-            }
-            next += interval;
-            let after = state.clock.now();
-            if next <= after {
-                next = after + interval;
-            }
+        let due = match last_sent {
+            None => now,
+            Some((at, _)) if state.has_queued() => at + interval / 2,
+            Some((at, true)) => at + interval,
+            Some((at, false)) => at + interval + interval / 2,
+        };
+        if now < due {
+            state.clock.wait_until(due, &state.stop, seen);
+            continue;
         }
-        state.clock.wait_until(next, &state.stop);
+        let keepalive = if let Some(sample) = state.pop() {
+            deliver_sample(state, &binding, &mut publication, sample);
+            false
+        } else {
+            deliver_keepalive(state, &binding, &mut publication);
+            true
+        };
+        last_sent = Some((now, keepalive));
     }
 }
 
@@ -1168,14 +1212,12 @@ fn keepalive_frame(
 }
 
 struct PreviewBuffers {
-    planes: Vec<u8>,
     payload: Vec<u8>,
     source: Option<I420Buffer>,
 }
 
 fn run_preview(state: &State) {
     let mut buffers = PreviewBuffers {
-        planes: Vec::new(),
         payload: Vec::new(),
         source: None,
     };
@@ -1193,7 +1235,8 @@ fn run_preview(state: &State) {
                 });
             next = now + frame_interval(fps);
         }
-        state.clock.wait_until(next, &state.stop);
+        let seen = state.clock.wakes();
+        state.clock.wait_until(next, &state.stop, seen);
     }
 }
 
@@ -1211,17 +1254,13 @@ fn emit_preview(state: &State, buffers: &mut PreviewBuffers, generation: &mut u6
     let (Some(output), Some(viewport)) = (output, viewport) else {
         return false;
     };
-    let (width, height, pts_us) = {
-        let Ok(history) = state.history.lock() else {
-            return false;
-        };
-        let Some(frame) = history.newest() else {
-            return false;
-        };
-        buffers.planes.clear();
-        buffers.planes.extend_from_slice(&frame.planes);
-        (frame.width, frame.height, frame.pts_us)
+    let Ok(history) = state.history.lock() else {
+        return false;
     };
+    let Some(frame) = history.newest() else {
+        return false;
+    };
+    let (width, height, pts_us) = (frame.width, frame.height, frame.pts_us);
     let Some((output_width, output_height)) =
         fit_preview_size(width, height, viewport.0, viewport.1)
     else {
@@ -1237,29 +1276,23 @@ fn emit_preview(state: &State, buffers: &mut PreviewBuffers, generation: &mut u6
     let Some(source) = buffers.source.as_mut() else {
         return false;
     };
-    {
-        let strides = source.strides();
-        let (y, u, v) = source.data_mut();
-        let frame = HistoryFrame {
-            width,
-            height,
-            pts_us,
-            planes: std::mem::take(&mut buffers.planes),
-        };
-        copy_history(&frame, strides, y, u, v);
-        buffers.planes = frame.planes;
-    }
+    // Copied straight from history; holding the lock costs no more than the copy out did.
+    let strides = source.strides();
+    let (y, u, v) = source.data_mut();
+    copy_history(frame, strides, y, u, v);
+    drop(history);
     let scaled = source.scale(
         i32::try_from(output_width).unwrap_or(0),
         i32::try_from(output_height).unwrap_or(0),
     );
+    // The 16-byte header (pts, width, height) goes last, so the reader can strip it without
+    // moving the pixels.
+    let pixels = output_width as usize * output_height as usize * 4;
     buffers.payload.clear();
-    buffers
-        .payload
-        .resize(16 + output_width as usize * output_height as usize * 4, 0);
-    buffers.payload[..8].copy_from_slice(&pts_us.to_le_bytes());
-    buffers.payload[8..12].copy_from_slice(&output_width.to_le_bytes());
-    buffers.payload[12..16].copy_from_slice(&output_height.to_le_bytes());
+    buffers.payload.resize(pixels + 16, 0);
+    buffers.payload[pixels..pixels + 8].copy_from_slice(&pts_us.to_le_bytes());
+    buffers.payload[pixels + 8..pixels + 12].copy_from_slice(&output_width.to_le_bytes());
+    buffers.payload[pixels + 12..].copy_from_slice(&output_height.to_le_bytes());
     let (y, u, v) = scaled.data();
     let (stride_y, stride_u, stride_v) = scaled.strides();
     yuv_helper::i420_to_argb(
@@ -1269,7 +1302,7 @@ fn emit_preview(state: &State, buffers: &mut PreviewBuffers, generation: &mut u6
         stride_u,
         v,
         stride_v,
-        &mut buffers.payload[16..],
+        &mut buffers.payload[..pixels],
         output_width * 4,
         i32::try_from(output_width).unwrap_or(0),
         i32::try_from(output_height).unwrap_or(0),
@@ -1335,12 +1368,12 @@ pub(crate) fn monotonic_us() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Condvar;
 
     #[derive(Default)]
     struct ManualClock {
         now: Mutex<Duration>,
         changed: Condvar,
+        wakes: AtomicU64,
         waiters: AtomicU64,
         delivery_deadline: Mutex<Duration>,
     }
@@ -1382,7 +1415,11 @@ mod tests {
             self.now.lock().map_or(Duration::ZERO, |now| *now)
         }
 
-        fn wait_until(&self, deadline: Duration, stop: &AtomicBool) {
+        fn wakes(&self) -> u64 {
+            self.wakes.load(Ordering::SeqCst)
+        }
+
+        fn wait_until(&self, deadline: Duration, stop: &AtomicBool, seen: u64) {
             if thread::current().name() == Some("frame-delivery")
                 && let Ok(mut delivery_deadline) = self.delivery_deadline.lock()
             {
@@ -1393,7 +1430,10 @@ mod tests {
             let Ok(mut now) = self.now.lock() else {
                 return;
             };
-            while *now < deadline && !stop.load(Ordering::Relaxed) {
+            while *now < deadline
+                && !stop.load(Ordering::Relaxed)
+                && self.wakes.load(Ordering::SeqCst) == seen
+            {
                 let Ok(next) = self.changed.wait(now) else {
                     return;
                 };
@@ -1402,6 +1442,9 @@ mod tests {
         }
 
         fn wake(&self) {
+            // Counted under the time lock so a waiter cannot miss it between its check and wait.
+            let _now = self.now.lock();
+            self.wakes.fetch_add(1, Ordering::SeqCst);
             self.changed.notify_all();
         }
     }
@@ -1739,7 +1782,8 @@ mod tests {
         clock.advance(Duration::from_millis(20));
         output.wait_for(1);
         clock.wait_for_next_delivery_deadline(delivery_deadline);
-        clock.advance(Duration::from_millis(20));
+        // The first repeat waits one and a half intervals (25 ms at 60 fps).
+        clock.advance(Duration::from_millis(30));
         output.wait_for(2);
         let frames = output
             .frames
@@ -1757,7 +1801,7 @@ mod tests {
     }
 
     #[test]
-    fn preview_interface_preserves_header_and_fitted_dimensions() {
+    fn preview_interface_preserves_trailer_and_fitted_dimensions() {
         initialize_platform();
         let clock = Arc::new(ManualClock::default());
         let (callback, received) = preview_recorder();
@@ -1794,20 +1838,25 @@ mod tests {
         let payload = frames
             .first()
             .unwrap_or_else(|| panic!("preview frame was not emitted"));
-        assert_eq!(payload.len(), 16 + 7 * 5 * 4);
+        let pixels = 7 * 5 * 4;
+        assert_eq!(payload.len(), pixels + 16);
         assert_eq!(
-            i64::from_le_bytes(payload[..8].try_into().unwrap_or([0; 8])),
+            i64::from_le_bytes(payload[pixels..pixels + 8].try_into().unwrap_or([0; 8])),
             13
         );
         assert_eq!(
-            u32::from_le_bytes(payload[8..12].try_into().unwrap_or([0; 4])),
+            u32::from_le_bytes(
+                payload[pixels + 8..pixels + 12]
+                    .try_into()
+                    .unwrap_or([0; 4])
+            ),
             7
         );
         assert_eq!(
-            u32::from_le_bytes(payload[12..16].try_into().unwrap_or([0; 4])),
+            u32::from_le_bytes(payload[pixels + 12..].try_into().unwrap_or([0; 4])),
             5
         );
-        let row_values: Vec<_> = payload[16..]
+        let row_values: Vec<_> = payload[..pixels]
             .as_chunks::<{ 7 * 4 }>()
             .0
             .iter()

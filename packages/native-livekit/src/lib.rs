@@ -787,7 +787,7 @@ async fn run_worker(
         let audio = audio.clone();
         tokio::spawn(async move {
             let mut buffer = VecDeque::new();
-            let max_backlog_samples = MAX_AUDIO_BACKLOG_MS * samples_per_10ms;
+            let max_backlog_samples = MAX_AUDIO_BACKLOG_MS / 10 * samples_per_10ms;
             while let Some(pcm_chunk) = pcm_rx.recv().await {
                 buffer.extend(pcm_chunk);
                 while buffer.len() > max_backlog_samples {

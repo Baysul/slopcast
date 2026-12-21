@@ -225,8 +225,13 @@ impl WgcCapture {
         if now < self.next_poll_at {
             return;
         }
-        let interval_ms = u64::from(1000 / capture_poll_fps().max(1));
-        self.next_poll_at = now + Duration::from_millis(interval_ms);
         self.capturer.capture_frame();
+        // Whole milliseconds would poll 60 fps at 62.5 Hz.
+        let interval = Duration::from_micros(1_000_000 / u64::from(capture_poll_fps().max(1)));
+        self.next_poll_at += interval;
+        let after = Instant::now();
+        if self.next_poll_at <= after {
+            self.next_poll_at = after + interval;
+        }
     }
 }
