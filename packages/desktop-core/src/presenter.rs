@@ -93,12 +93,33 @@ pub struct EndpointHealth {
     pub warning: Option<String>,
 }
 
-/// The Settings field's own edit, while it differs from the active or pending endpoint.
+/// The Settings status for a server that takes over when the open room closes.
+pub const ENDPOINT_APPLIES_LATER: &str =
+    "Connected. Slopcast switches to this server when the room closes.";
+const ENDPOINT_APPLIED: &str = "Connected. Slopcast now uses this server.";
+const ENDPOINT_CURRENT: &str = "Connected. Slopcast already uses this server.";
+
+/// What a healthy endpoint check led to.
+enum Validated {
+    /// It is the endpoint in use.
+    Current,
+    /// It replaces the one in use when the room closes.
+    Deferred,
+    /// It is now the endpoint in use.
+    Applied,
+    /// A room is open, so the person chooses whether to replace it.
+    NeedsChoice,
+}
+
+/// The last endpoint checked from Settings, and what came of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EndpointDraft {
     pub text: String,
     pub availability: EndpointAvailability,
+    /// The error, or what a healthy check changed.
     pub message: Option<String>,
+    /// Set when the checked server's API version differs from this app's.
+    pub warning: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -965,6 +986,7 @@ impl Inner {
                         text,
                         availability: EndpointAvailability::Typing,
                         message: None,
+                        warning: None,
                     });
                 });
             }
@@ -984,6 +1006,7 @@ impl Inner {
                     let Some(candidate) = p.view.endpoint_switch_candidate.take() else {
                         return false;
                     };
+                    Self::report_draft(p, &candidate, ENDPOINT_APPLIES_LATER);
                     p.view.settings.pending_api_endpoint = Some(candidate);
                     true
                 });
@@ -1418,6 +1441,7 @@ impl Inner {
         };
         let finish = |p: &mut Private, pending: Option<&String>| {
             if let Some(pending) = pending {
+                Self::report_draft(p, pending, ENDPOINT_APPLIES_LATER);
                 p.view.settings.pending_api_endpoint = Some(pending.clone());
             }
             p.view.endpoint_switch_candidate = None;
@@ -2182,12 +2206,21 @@ impl Inner {
         p.view.settings.api_endpoint = endpoint.into();
         p.view.settings.api_endpoint_is_custom = true;
         p.view.settings.pending_api_endpoint = None;
-        p.view.endpoint_draft = None;
+        Self::report_draft(p, endpoint, ENDPOINT_APPLIED);
         p.view.endpoint.target = Some(endpoint.into());
         p.view.endpoint.availability = EndpointAvailability::Healthy;
         p.view.endpoint.healthy = true;
         p.view.endpoint.message = None;
         p.view.endpoint.warning = None;
+    }
+
+    /// Updates the Settings status line when it shows a healthy check of `endpoint`.
+    fn report_draft(p: &mut Private, endpoint: &str, message: &str) {
+        if let Some(draft) = p.view.endpoint_draft.as_mut().filter(|draft| {
+            draft.text == endpoint && draft.availability == EndpointAvailability::Healthy
+        }) {
+            draft.message = Some(message.into());
+        }
     }
 
     async fn persist_endpoint_fields(&self) {
@@ -2286,6 +2319,7 @@ impl Inner {
                 text: text.clone(),
                 availability: EndpointAvailability::Checking,
                 message: None,
+                warning: None,
             });
         });
         let result = self.api.check_endpoint(&text).await;
@@ -2302,10 +2336,19 @@ impl Inner {
                     p.view.endpoint_draft = Some(EndpointDraft {
                         text: healthy.url.clone(),
                         availability: EndpointAvailability::Healthy,
-                        message: healthy.warning.clone(),
+                        message: None,
+                        warning: healthy.warning,
                     });
                 });
-                self.endpoint_validated(healthy.url).await;
+                // Applying reports itself, and a switch that needs a choice shows the choice.
+                let status = match self.endpoint_validated(healthy.url.clone()).await {
+                    Validated::Current => ENDPOINT_CURRENT,
+                    Validated::Deferred => ENDPOINT_APPLIES_LATER,
+                    Validated::Applied | Validated::NeedsChoice => return,
+                };
+                if self.draft_check.load(Ordering::Acquire) == generation {
+                    self.update(|p| Self::report_draft(p, &healthy.url, status));
+                }
             }
             Err(failure) => self.update(|p| {
                 if let Some(draft) = p.view.endpoint_draft.as_mut() {
@@ -2317,13 +2360,8 @@ impl Inner {
     }
 
     /// A healthy endpoint was confirmed, either the current target or a Settings edit.
-    async fn endpoint_validated(&self, endpoint: String) {
-        enum Outcome {
-            Nothing,
-            Persist,
-            Confirm,
-        }
-        let outcome = self.update(|p| {
+    async fn endpoint_validated(&self, endpoint: String) -> Validated {
+        let (outcome, persist) = self.update(|p| {
             let has_room = p.room.is_some();
             let has_replacement = p.replacement.is_some();
             if endpoint == p.view.settings.api_endpoint {
@@ -2331,28 +2369,28 @@ impl Inner {
                 p.view.endpoint.availability = EndpointAvailability::Healthy;
                 p.view.endpoint.healthy = true;
                 if has_room || p.view.settings.pending_api_endpoint.is_none() {
-                    return Outcome::Nothing;
+                    return (Validated::Current, false);
                 }
                 p.view.settings.pending_api_endpoint = None;
-                return Outcome::Persist;
+                return (Validated::Current, true);
             }
             if p.view.settings.pending_api_endpoint.as_ref() == Some(&endpoint)
                 && (has_room || has_replacement)
             {
-                return Outcome::Nothing;
+                return (Validated::Deferred, false);
             }
             if !has_room && !has_replacement {
                 Self::activate_endpoint(p, &endpoint);
-                return Outcome::Persist;
+                return (Validated::Applied, true);
             }
+            // Settings asks whether to replace the room, next to the field.
             p.view.endpoint_switch_candidate = Some(endpoint.clone());
-            Outcome::Confirm
+            (Validated::NeedsChoice, false)
         });
-        match outcome {
-            Outcome::Nothing => {}
-            Outcome::Persist => self.persist_endpoint_fields().await,
-            Outcome::Confirm => self.emit(Event::ShowMain),
+        if persist {
+            self.persist_endpoint_fields().await;
         }
+        outcome
     }
 
     async fn update_stream_settings(self: &Arc<Self>, changes: Map<String, Value>) {

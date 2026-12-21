@@ -19,7 +19,7 @@ use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::{ActiveTheme, Disableable, StyledExt};
 use gpui_kit::*;
 
-const SUCCESS: Hsla = hsla(0.3600, 0.5500, 0.5600, 1.0);
+pub(crate) const SUCCESS: Hsla = hsla(0.3600, 0.5500, 0.5600, 1.0);
 const SIDEBAR_WIDTH: Pixels = px(352.);
 
 /// Starts the process-lifetime presenter and opens its main window.
