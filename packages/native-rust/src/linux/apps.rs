@@ -6,7 +6,7 @@ use super::{CAPTURE_NODE_NAME, mpris, pw_init, sync_registry};
 use crate::AudioApp;
 use pipewire::spa::utils::dict::DictRef;
 use pipewire::types::ObjectType;
-use std::cell::RefCell;
+use std::cell::{LazyCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Mutex;
@@ -140,8 +140,8 @@ fn collect_client_pids(
     let reg_cell = bind_registry;
     let core_rc = core.clone();
 
-    let proc_list = Rc::new(iter_proc());
-    let proc_list_cb = proc_list;
+    // Reading all of /proc is slow, and most apps report their own process id.
+    let processes = LazyCell::new(iter_proc);
 
     let _reg_listener = registry
         .add_listener_local()
@@ -159,7 +159,7 @@ fn collect_client_pids(
                     })
                     .or_else(|| {
                         (!app_name.is_empty())
-                            .then(|| resolve_pid_by_name(&proc_list_cb, app_name))
+                            .then(|| resolve_pid_by_name(&processes, app_name))
                             .flatten()
                     });
                 if let Some(pid) = pid {
@@ -194,11 +194,11 @@ fn collect_client_pids(
                     })
                     .or_else(|| {
                         resolve_pid_by_binary(
-                            &proc_list_cb,
+                            &processes,
                             props.get("application.process.binary").unwrap_or(""),
                         )
                     })
-                    .or_else(|| resolve_pid_by_name(&proc_list_cb, stream_name))
+                    .or_else(|| resolve_pid_by_name(&processes, stream_name))
                     .unwrap_or(0);
 
                 if pid == our_pid || stream_name.to_lowercase().contains("slopcast") {

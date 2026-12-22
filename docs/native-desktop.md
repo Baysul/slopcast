@@ -10,7 +10,7 @@ The desktop executable is a Rust GPUI Kit application. The former Tauri backend,
 
 The process owns one presenter and one runtime. Main and settings windows observe the same snapshot. Buttons, tray items and global shortcuts dispatch the same actions. Single-instance ownership is scoped to the settings identity; a second launch activates the existing presenter instead of opening another capture session.
 
-Preview frames pass directly from the native callback through `MediaHub` into GPUI. Frames are validated as tightly packed BGRA, coalesced to the newest frame, scaled in physical pixels and rendered with preserved aspect ratio. Replaced and cleared images are explicitly removed from the sprite atlas. Hidden/closed windows clear the preview viewport, and showing the window restores it without restarting publication.
+Preview frames pass directly from the native callback through `MediaHub` into GPUI. Frames are validated as tightly packed BGRA, coalesced to the newest frame, scaled in physical pixels and rendered with preserved aspect ratio. Replaced and cleared images are explicitly removed from the sprite atlas. The preview runs at up to 30 fps, whatever the stream rate. Hidden/closed windows clear the preview viewport, and showing the window restores it without restarting publication.
 
 ## Build and run
 

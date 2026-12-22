@@ -50,6 +50,9 @@ static CAPTURE_ENDED_EMITTED: AtomicBool = AtomicBool::new(false);
 /// evidence of failure; roughly half a second of frames never claiming one is.
 const CURSOR_MISSING_MIN_DELIVERED: u64 = 30;
 
+/// Longest nap between polls, so stopping stays quick at low frame rates.
+pub(crate) const MAX_POLL_SLEEP: Duration = Duration::from_millis(50);
+
 pub(crate) fn set_preview_callback(callback: Box<dyn Fn(Vec<u8>, i64) + Send + Sync>) {
     let output: PreviewOutput = Arc::from(callback);
     if let Ok(mut coordinator) = CAPTURE.lock() {
@@ -271,7 +274,7 @@ fn run_source(
                 let _ = ready_sender.send(Ok(()));
                 while !stop.load(Ordering::Relaxed) {
                     capture.poll();
-                    thread::sleep(Duration::from_millis(1));
+                    thread::sleep(capture.until_next_poll());
                 }
             }
             Err(error) => {
@@ -285,7 +288,7 @@ fn run_source(
                     let _ = ready_sender.send(Ok(()));
                     while !stop.load(Ordering::Relaxed) {
                         capture.poll();
-                        thread::sleep(Duration::from_millis(1));
+                        thread::sleep(capture.until_next_poll());
                     }
                 }
                 Err(error) => {
