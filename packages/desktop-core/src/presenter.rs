@@ -925,6 +925,14 @@ impl Inner {
                 let codecs = codecs::recommend_codec(&codecs::from_native(
                     &native_livekit::get_native_supported_codecs(),
                 ));
+                // Windows lists H.264 as hardware without checking, so it keeps VP8.
+                let has_hardware_h264 = codecs.iter().any(|c| c.hardware && c.codec == "h264");
+                if cfg!(target_os = "linux")
+                    && has_hardware_h264
+                    && let Err(error) = storage.init_video_codec("h264")
+                {
+                    log::warn!("Could not save the default codec: {error}");
+                }
                 (codecs, storage.read_stream_settings())
             }
         })

@@ -28,6 +28,8 @@ The pinned GPUI Kit version is `0.9.0`. Windows builds require a Windows host wi
 
 ## Settings and desktop services
 
+On Linux, a new install streams H.264 when the GPU can encode it, and VP8 otherwise. Saved settings are never changed.
+
 Existing settings remain compatible: `stream-settings.json`, `onboarding.json`, `desktop-preferences.json` and `settings-location.json` retain their schemas. The identity directory remains `~/.config/slopcast` on Linux and `%APPDATA%\slopcast` on Windows. `SLOPCAST_SETTINGS_DIR` isolates a development/test instance.
 
 The main view retains the Tauri layout: a 40 px custom title bar, a centered 16:9 preview with 24 px padding, and a 352 px sidebar with source and audio sections. Telemetry overlays the live preview. All five themes retain their original light and dark palettes.
