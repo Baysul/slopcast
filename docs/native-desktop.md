@@ -10,7 +10,7 @@ The desktop executable is a Rust GPUI Kit application. The former Tauri backend,
 
 The process owns one presenter and one runtime. Main and settings windows observe the same snapshot. Buttons, tray items and global shortcuts dispatch the same actions. Single-instance ownership is scoped to the settings identity; a second launch activates the existing presenter instead of opening another capture session.
 
-Preview frames pass directly from the native callback through `MediaHub` into GPUI. Frames are validated as tightly packed BGRA, coalesced to the newest frame, scaled in physical pixels and rendered with preserved aspect ratio. Replaced and cleared images are explicitly removed from the sprite atlas. Hidden/closed windows clear the preview viewport, and showing the window restores it without restarting publication.
+Preview frames pass directly from the native callback through `MediaHub` into GPUI. Frames are validated as tightly packed BGRA, coalesced to the newest frame, scaled in physical pixels and rendered with preserved aspect ratio. Replaced and cleared images are explicitly removed from the sprite atlas. The preview runs at up to 30 fps, whatever the stream rate. Hidden/closed windows clear the preview viewport, and showing the window restores it without restarting publication.
 
 ## Build and run
 
@@ -27,6 +27,8 @@ Linux builds need a working Vulkan driver at runtime, X11/Wayland and xkbcommon,
 The pinned GPUI Kit version is `0.9.0`. Windows builds require a Windows host with the MSVC toolchain and Windows SDK: GPUI compiles its release DirectX shaders with the SDK's `fxc.exe`. Windows CI therefore requires a native Windows runner.
 
 ## Settings and desktop services
+
+On Linux, a new install streams H.264 when the GPU can encode it, and VP8 otherwise. Saved settings are never changed.
 
 Existing settings remain compatible: `stream-settings.json`, `onboarding.json`, `desktop-preferences.json` and `settings-location.json` retain their schemas. The identity directory remains `~/.config/slopcast` on Linux and `%APPDATA%\slopcast` on Windows. `SLOPCAST_SETTINGS_DIR` isolates a development/test instance.
 

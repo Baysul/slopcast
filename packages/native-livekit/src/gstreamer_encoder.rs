@@ -89,6 +89,15 @@ impl EncoderPlan {
         self.chain.encoder
     }
 
+    /// The VA encoders only take NV12, so `videoconvert` would convert every frame.
+    fn input_format(&self) -> gst_video::VideoFormat {
+        if self.encoder_name().starts_with("va") {
+            gst_video::VideoFormat::Nv12
+        } else {
+            gst_video::VideoFormat::I420
+        }
+    }
+
     fn creates_pre_chain(&self) -> Result<Vec<gst::Element>, String> {
         self.chain
             .pre_chain
@@ -246,8 +255,9 @@ fn stat_u64(element: &gst::Element, name: &str) -> Option<u64> {
     element.property_value(name).get::<u64>().ok()
 }
 
+/// The queue levels are 64-bit properties; reading them as `u32` always fails.
 fn stat_u32(element: &gst::Element, name: &str) -> Option<u32> {
-    element.property_value(name).get::<u32>().ok()
+    stat_u64(element, name).and_then(|value| u32::try_from(value).ok())
 }
 
 fn running_time_ns(appsrc: &gst_app::AppSrc) -> Result<u64, String> {
@@ -263,6 +273,7 @@ fn running_time_ns(appsrc: &gst_app::AppSrc) -> Result<u64, String> {
 #[derive(Clone)]
 pub(crate) struct VideoInput {
     appsrc: gst_app::AppSrc,
+    format: gst_video::VideoFormat,
     width: u32,
     height: u32,
     fps: Arc<AtomicU32>,
@@ -281,7 +292,11 @@ impl VideoInput {
 
         let sequence = sample.sequence;
         let capture_pts_us = sample.pts_us;
-        let mut buffer = gst::Buffer::from_mut_slice(sample.buffer);
+        let mut buffer = if self.format == gst_video::VideoFormat::Nv12 {
+            gst::Buffer::from_mut_slice(sample.buffer.into_nv12()?)
+        } else {
+            gst::Buffer::from_mut_slice(sample.buffer)
+        };
         let mut anchor = self
             .pts_anchor
             .lock()
@@ -317,7 +332,7 @@ impl VideoInput {
 
         self.appsrc
             .push_buffer(buffer)
-            .map_err(|error| format!("GStreamer appsrc rejected an I420 frame: {error}"))?;
+            .map_err(|error| format!("GStreamer appsrc rejected a video frame: {error}"))?;
         // Six property reads per frame, so only when tracing.
         if frame_trace_enabled() {
             let queue_depth = self.appsrc_stats().level_buffers.unwrap_or(0) as usize;
@@ -421,17 +436,14 @@ impl GstreamerEncoder {
         let encoder_name = plan.encoder_name();
 
         let fps = i32::try_from(config.fps).map_err(|_| "GStreamer encoder fps exceeds i32")?;
-        let input_info = gst_video::VideoInfo::builder(
-            gst_video::VideoFormat::I420,
-            config.width,
-            config.height,
-        )
-        .fps(gst::Fraction::new(fps, 1))
-        .build()
-        .map_err(|error| format!("Failed to build GStreamer I420 video info: {error}"))?;
+        let input_format = plan.input_format();
+        let input_info = gst_video::VideoInfo::builder(input_format, config.width, config.height)
+            .fps(gst::Fraction::new(fps, 1))
+            .build()
+            .map_err(|error| format!("Failed to build GStreamer video info: {error}"))?;
         let input_caps = input_info
             .to_caps()
-            .map_err(|error| format!("Failed to build GStreamer I420 caps: {error}"))?;
+            .map_err(|error| format!("Failed to build GStreamer video caps: {error}"))?;
         let appsrc = gst_app::AppSrc::builder()
             .caps(&input_caps)
             .format(gst::Format::Time)
@@ -544,6 +556,7 @@ impl GstreamerEncoder {
             sink_pad,
             input: VideoInput {
                 appsrc,
+                format: input_format,
                 width: config.width,
                 height: config.height,
                 fps: Arc::new(AtomicU32::new(config.fps)),

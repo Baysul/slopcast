@@ -138,6 +138,9 @@ pub(super) fn show_main(entity: &Entity<PresenterApp>, cx: &mut App) {
     }
 }
 
+/// Longer than the time between two preview frames.
+const PREVIEW_GAP: std::time::Duration = std::time::Duration::from_millis(50);
+
 pub(crate) struct PresenterApp {
     window: Option<AnyWindowHandle>,
     quit_subscription: Option<Subscription>,
@@ -153,6 +156,7 @@ pub(crate) struct PresenterApp {
     telemetry_visible: bool,
     pub(crate) view: Snapshot,
     preview: Option<Arc<RenderImage>>,
+    previewed_at: Option<std::time::Instant>,
     preview_area: Size<Pixels>,
     selected_source: Option<media::SourceSelection>,
     audio_waves: std::collections::BTreeMap<i32, Vec<f64>>,
@@ -193,6 +197,7 @@ impl PresenterApp {
             title_drag: Default::default(),
             telemetry_visible: true,
             preview: None,
+            previewed_at: None,
             preview_area: size(px(700.), px(800.)),
             selected_source: None,
             audio_waves: std::collections::BTreeMap::new(),
@@ -269,7 +274,11 @@ impl PresenterApp {
                             for wave in update {
                                 app.audio_waves.insert(wave.id, wave.columns);
                             }
-                            if app.visible {
+                            // A running preview redraws the window anyway, with these levels.
+                            let redrawing = app
+                                .previewed_at
+                                .is_some_and(|at| at.elapsed() < PREVIEW_GAP);
+                            if app.visible && !redrawing {
                                 cx.notify();
                             }
                         })
@@ -293,6 +302,7 @@ impl PresenterApp {
                         .update(cx, |app, cx| {
                             if app.visible && app.view.capture != CaptureStage::Idle {
                                 app.replace_preview(image, cx);
+                                app.previewed_at = Some(std::time::Instant::now());
                             }
                             app.frames_received += 1;
                             cx.notify();

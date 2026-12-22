@@ -6,6 +6,7 @@ import type { ViewerReplaySnapshot } from './viewer-replay';
 
 interface UseViewerReplayOptions {
   readonly mediaStream: MediaStream | null;
+  readonly getVideoMimeType: ((stream: MediaStream) => string | null) | undefined;
   readonly isLive: boolean;
   readonly liveVideoRef: React.RefObject<HTMLVideoElement | null>;
   readonly replayVideoRef: React.RefObject<HTMLVideoElement | null>;
@@ -24,6 +25,7 @@ export interface UseViewerReplayResult {
 
 export const useViewerReplay = ({
   mediaStream,
+  getVideoMimeType,
   isLive,
   liveVideoRef,
   replayVideoRef,
@@ -83,7 +85,7 @@ export const useViewerReplay = ({
       }
 
       activeStreamRef.current = mediaStream;
-      controller.startShare(mediaStream).catch((error) => {
+      controller.startShare(mediaStream, getVideoMimeType?.(mediaStream) ?? null).catch((error) => {
         console.info('[Replay] Could not start viewer-session buffering:', error);
       });
       return;
@@ -93,7 +95,7 @@ export const useViewerReplay = ({
       activeStreamRef.current = null;
       controller.endShare();
     }
-  }, [isLive, mediaStream]);
+  }, [getVideoMimeType, isLive, mediaStream]);
 
   useEffect(() => {
     const controller = controllerRef.current;
@@ -109,7 +111,7 @@ export const useViewerReplay = ({
       const hasVideo = mediaStream.getVideoTracks().some((track) => track.readyState === 'live');
       if (isLive && hasVideo) {
         activeStreamRef.current = mediaStream;
-        controller.startShare(mediaStream).catch((error) => {
+        controller.startShare(mediaStream, getVideoMimeType?.(mediaStream) ?? null).catch((error) => {
           console.info('[Replay] Could not restart buffering after a video track change:', error);
         });
         return undefined;
@@ -126,7 +128,7 @@ export const useViewerReplay = ({
       mediaStream.removeEventListener('addtrack', handleTrackChange);
       mediaStream.removeEventListener('removetrack', handleTrackChange);
     };
-  }, [isLive, mediaStream]);
+  }, [getVideoMimeType, isLive, mediaStream]);
 
   const setWindowSeconds = useCallback((seconds: number) => {
     controllerRef.current?.setWindowSeconds(seconds);

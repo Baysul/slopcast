@@ -136,6 +136,26 @@ impl SettingsStorage {
         Ok(sanitize_stream_settings(&Value::Object(raw)))
     }
 
+    /// Saves the codec a new install starts with. Does nothing once stream settings exist.
+    ///
+    /// # Errors
+    /// Returns an error if the file cannot be checked or written.
+    pub fn init_video_codec(&self, codec: &str) -> Result<(), String> {
+        let directory = self.directory()?;
+        let path = directory.join(STREAM_SETTINGS_FILE);
+        let exists = path
+            .try_exists()
+            .map_err(|error| format!("Cannot check {}: {error}", path.display()))?;
+        if exists {
+            return Ok(());
+        }
+        let settings = StreamSettings {
+            video_codec: codec.into(),
+            ..StreamSettings::default()
+        };
+        write_json(&path, &settings)
+    }
+
     /// Merges changed fields into the saved stream settings, under the storage lock.
     ///
     /// # Errors

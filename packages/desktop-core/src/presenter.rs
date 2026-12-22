@@ -487,6 +487,7 @@ struct Inner {
     capture_session: AtomicU64,
     audio_revision: AtomicU64,
     audio_lock: AsyncMutex<()>,
+    metering_lock: AsyncMutex<()>,
     endpoint_check: AtomicU64,
     draft_check: AtomicU64,
     live_update: AtomicU64,
@@ -611,6 +612,7 @@ impl Presenter {
             capture_session: AtomicU64::new(0),
             audio_revision: AtomicU64::new(0),
             audio_lock: AsyncMutex::new(()),
+            metering_lock: AsyncMutex::new(()),
             endpoint_check: AtomicU64::new(0),
             draft_check: AtomicU64::new(0),
             live_update: AtomicU64::new(0),
@@ -923,6 +925,14 @@ impl Inner {
                 let codecs = codecs::recommend_codec(&codecs::from_native(
                     &native_livekit::get_native_supported_codecs(),
                 ));
+                // Windows lists H.264 as hardware without checking, so it keeps VP8.
+                let has_hardware_h264 = codecs.iter().any(|c| c.hardware && c.codec == "h264");
+                if cfg!(target_os = "linux")
+                    && has_hardware_h264
+                    && let Err(error) = storage.init_video_codec("h264")
+                {
+                    log::warn!("Could not save the default codec: {error}");
+                }
                 (codecs, storage.read_stream_settings())
             }
         })
@@ -940,10 +950,7 @@ impl Inner {
             p.hydrate_settings(saved);
             p.view.hydrated = true;
         });
-        match blocking(media::start_metering).await {
-            Ok(Ok(_)) => {}
-            Ok(Err(error)) | Err(error) => log::warn!("Audio metering unavailable: {error}"),
-        }
+        self.sync_metering().await;
         let poll = Arc::clone(&self);
         self.spawn(async move { poll.poll_audio_apps().await });
     }
@@ -1018,12 +1025,12 @@ impl Inner {
             Command::Action(action) => self.handle_action(action).await,
             Command::Quit { anyway } => self.quit(anyway).await,
             Command::SetMainVisible(visible) => {
-                let refresh = self.update(|p| {
-                    let became_visible = visible && !p.main_visible;
-                    p.main_visible = visible;
-                    became_visible
-                });
-                if refresh {
+                let changed =
+                    self.update(|p| std::mem::replace(&mut p.main_visible, visible) != visible);
+                if changed {
+                    self.sync_metering().await;
+                }
+                if changed && visible {
                     self.load_audio_apps().await;
                 }
             }
@@ -2017,6 +2024,24 @@ impl Inner {
             if self.read(|p| p.main_visible) {
                 self.load_audio_apps().await;
             }
+        }
+    }
+
+    /// Meters every playing app, so it only runs while the window can show the levels.
+    async fn sync_metering(&self) {
+        let _guard = self.metering_lock.lock().await;
+        let visible = self.read(|p| p.main_visible);
+        let result = blocking(move || {
+            if visible {
+                media::start_metering()
+            } else {
+                media::stop_metering()
+            }
+        })
+        .await;
+        match result {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) | Err(error) => log::warn!("Audio metering unavailable: {error}"),
         }
     }
 

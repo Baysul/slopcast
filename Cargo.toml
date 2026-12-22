@@ -16,5 +16,17 @@ opt-level = 0
 [profile.release.package."*"]
 opt-level = "z"
 
+# These lay out the window on every preview frame. Speed matters more than size here.
+[profile.release.package.gpui-pre]
+opt-level = 3
+[profile.release.package.gpui-base]
+opt-level = 3
+[profile.release.package.gpui-component]
+opt-level = 3
+[profile.release.package.taffy]
+opt-level = 3
+[profile.release.package.slotmap]
+opt-level = 3
+
 [patch.crates-io]
 webrtc-sys = { path = "vendor/webrtc-sys" }

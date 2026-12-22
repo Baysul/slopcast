@@ -7,7 +7,7 @@ use livekit::webrtc::desktop_capturer::{
     CaptureError, DesktopCaptureSourceType, DesktopCapturer, DesktopCapturerOptions,
 };
 
-use crate::desktop_capture::{capture_poll_fps, fire_capture_ended_once};
+use crate::desktop_capture::{MAX_POLL_SLEEP, capture_poll_fps, fire_capture_ended_once};
 use crate::frame_delivery::{CapturedFrame, FrameIngress, SourceIssue, monotonic_us};
 
 pub(crate) struct LinuxDesktopCapture {
@@ -95,6 +95,16 @@ impl LinuxDesktopCapture {
             next_poll_at: Instant::now(),
             glib_ctx,
         })
+    }
+
+    /// How long to sleep before calling `poll` again.
+    pub(crate) fn until_next_poll(&self) -> Duration {
+        if self.ended.load(Ordering::Relaxed) {
+            return MAX_POLL_SLEEP;
+        }
+        self.next_poll_at
+            .saturating_duration_since(Instant::now())
+            .min(MAX_POLL_SLEEP)
     }
 
     pub(crate) fn poll(&mut self) {

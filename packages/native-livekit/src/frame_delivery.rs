@@ -4,7 +4,7 @@ use std::sync::{Arc, Condvar, LazyLock, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 use gstreamer as gst;
 #[cfg(target_os = "linux")]
 use gstreamer_video as gst_video;
@@ -76,25 +76,60 @@ struct I420Layout {
     size: usize,
 }
 
+/// One frame's pixel memory. It goes back to the pool when `GStreamer` is done with it.
+#[cfg(target_os = "linux")]
+pub(crate) struct PooledPlanes {
+    bytes: Vec<u8>,
+    generation: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl PooledPlanes {
+    fn take(size: usize) -> Self {
+        let (mut bytes, generation) = if let Ok(mut freelist) = I420_FREELIST.lock() {
+            freelist.take()
+        } else {
+            log::warn!("I420 freelist lock poisoned; allocating a fresh plane buffer");
+            (Vec::new(), 0)
+        };
+        bytes.resize(size, 0);
+        Self { bytes, generation }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl AsMut<[u8]> for PooledPlanes {
+    fn as_mut(&mut self) -> &mut [u8] {
+        &mut self.bytes
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for PooledPlanes {
+    fn drop(&mut self) {
+        if self.bytes.is_empty() {
+            return;
+        }
+        if let Ok(mut freelist) = I420_FREELIST.lock() {
+            freelist.recycle(std::mem::take(&mut self.bytes), self.generation);
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) struct OwnedI420 {
     width: u32,
     height: u32,
     layout: I420Layout,
-    planes: Vec<u8>,
-    pool_generation: u64,
+    planes: PooledPlanes,
 }
 
 #[cfg(target_os = "linux")]
 impl OwnedI420 {
-    fn video_info(width: u32, height: u32) -> Result<gst_video::VideoInfo, String> {
-        gst_video::VideoInfo::builder(gst_video::VideoFormat::I420, width, height)
-            .build()
-            .map_err(|error| format!("Failed to build GStreamer I420 video info: {error}"))
-    }
-
     fn layout(width: u32, height: u32) -> Result<I420Layout, String> {
-        let info = Self::video_info(width, height)?;
+        let info = gst_video::VideoInfo::builder(gst_video::VideoFormat::I420, width, height)
+            .build()
+            .map_err(|error| format!("Failed to build GStreamer I420 video info: {error}"))?;
         let offsets = info.offset();
         let strides = info.stride();
         Ok(I420Layout {
@@ -108,19 +143,11 @@ impl OwnedI420 {
         let layout = Self::layout(width, height).unwrap_or_else(|error| {
             unreachable!("I420 VideoInfo for {width}x{height} cannot fail to build: {error}")
         });
-        let (mut planes, pool_generation) = if let Ok(mut freelist) = I420_FREELIST.lock() {
-            freelist.take()
-        } else {
-            log::warn!("I420 freelist lock poisoned; allocating a fresh plane buffer");
-            (Vec::new(), 0)
-        };
-        planes.resize(layout.size, 0);
         Self {
             width,
             height,
             layout,
-            planes,
-            pool_generation,
+            planes: PooledPlanes::take(layout.size),
         }
     }
 
@@ -134,9 +161,9 @@ impl OwnedI420 {
 
     fn data(&self) -> (&[u8], &[u8], &[u8]) {
         (
-            &self.planes[self.layout.offsets[0]..self.layout.offsets[1]],
-            &self.planes[self.layout.offsets[1]..self.layout.offsets[2]],
-            &self.planes[self.layout.offsets[2]..],
+            &self.planes.bytes[self.layout.offsets[0]..self.layout.offsets[1]],
+            &self.planes.bytes[self.layout.offsets[1]..self.layout.offsets[2]],
+            &self.planes.bytes[self.layout.offsets[2]..],
         )
     }
 
@@ -146,89 +173,109 @@ impl OwnedI420 {
             self.layout.offsets[1],
             self.layout.offsets[2],
         );
-        let (y_and_u, v_plane) = self.planes.split_at_mut(v);
+        let (y_and_u, v_plane) = self.planes.bytes.split_at_mut(v);
         let (y_and_u_head, u_plane) = y_and_u.split_at_mut(u);
         let (_, y_plane) = y_and_u_head.split_at_mut(y);
         (y_plane, u_plane, v_plane)
     }
 
+    /// Scales with libyuv, like the other platforms. `GStreamer`'s converter is several times
+    /// slower, which adds up at 60 fps.
     fn scale(self, width: u32, height: u32) -> Result<Self, String> {
         if self.width == width && self.height == height {
             return Ok(self);
         }
-        let src_info = Self::video_info(self.width, self.height)?;
-        let dst_info = Self::video_info(width, height)?;
-        let converter = Self::cached_converter(&src_info, &dst_info)
-            .ok_or_else(|| "Failed to create I420 scaler".to_string())?;
-
-        let mut dest = Self::new(width, height);
-        let src_buffer = gst::Buffer::from_mut_slice(self);
-        let mut dst_buffer = gst::Buffer::from_mut_slice(dest);
-        {
-            let src =
-                gst_video::VideoFrameRef::from_buffer_ref_readable(src_buffer.as_ref(), &src_info)
-                    .map_err(|error| format!("Failed to map I420 scale source: {error}"))?;
-            let dst_ref = dst_buffer
-                .get_mut()
-                .ok_or_else(|| "I420 scale destination is unexpectedly shared".to_string())?;
-            let mut dst_frame =
-                gst_video::VideoFrameRef::from_buffer_ref_writable(dst_ref, &dst_info)
-                    .map_err(|error| format!("Failed to map I420 scale destination: {error}"))?;
-            converter.frame_ref(&src, &mut dst_frame);
-        }
-        dest = dst_buffer
-            .try_into_inner::<OwnedI420>()
-            .map_err(|_| "I420 scaler destination lost its wrapped allocation".to_string())?;
-        Ok(dest)
+        let to_i32 = |size: u32| {
+            i32::try_from(size).map_err(|_| format!("Cannot scale a frame to {width}x{height}"))
+        };
+        let mut source = I420Buffer::new(self.width, self.height);
+        copy_i420(
+            self.data(),
+            self.strides(),
+            source.strides(),
+            source.data_mut(),
+            (self.width, self.height),
+        );
+        drop(self);
+        let scaled = source.scale(to_i32(width)?, to_i32(height)?);
+        let mut output = Self::new(width, height);
+        let strides = output.strides();
+        copy_i420(
+            scaled.data(),
+            scaled.strides(),
+            strides,
+            output.data_mut(),
+            (width, height),
+        );
+        Ok(output)
     }
 
-    fn cached_converter(
-        src: &gst_video::VideoInfo,
-        dst: &gst_video::VideoInfo,
-    ) -> Option<Arc<gst_video::VideoConverter>> {
-        #[allow(
-            clippy::type_complexity,
-            reason = "single cache entry keyed on four small dimensions; extracted type would obscure the tuple shape"
-        )]
-        static CACHE: std::sync::Mutex<
-            Option<(u32, u32, u32, u32, Arc<gst_video::VideoConverter>)>,
-        > = std::sync::Mutex::new(None);
-        let key = (src.width(), src.height(), dst.width(), dst.height());
-        #[allow(
-            clippy::collapsible_if,
-            reason = "guard + data check are clearer separated here for the cache-hit fast path"
-        )]
-        if let Ok(cache) = CACHE.lock()
-            && let Some((sw, sh, dw, dh, converter)) = cache.as_ref()
-            && (*sw, *sh, *dw, *dh) == key
-        {
-            return Some(Arc::clone(converter));
-        }
-        let converter = gst_video::VideoConverter::new(src, dst, None).ok()?;
-        let wrapped = Arc::new(converter);
-        if let Ok(mut cache) = CACHE.lock() {
-            *cache = Some((key.0, key.1, key.2, key.3, Arc::clone(&wrapped)));
-        }
-        Some(wrapped)
+    /// Repacks the frame as NV12, the only system-memory format the VA encoders take. libyuv does
+    /// this several times faster than `videoconvert`.
+    pub(crate) fn into_nv12(self) -> Result<PooledPlanes, String> {
+        let info =
+            gst_video::VideoInfo::builder(gst_video::VideoFormat::Nv12, self.width, self.height)
+                .build()
+                .map_err(|error| format!("Failed to build GStreamer NV12 video info: {error}"))?;
+        let stride = |plane: usize| {
+            u32::try_from(info.stride()[plane]).map_err(|_| "Invalid NV12 stride".to_string())
+        };
+        let to_i32 = |size: u32| i32::try_from(size).map_err(|_| "Invalid NV12 size".to_string());
+        let mut output = PooledPlanes::take(info.size());
+        let (luma, chroma) = output.bytes.split_at_mut(info.offset()[1]);
+        let (y, u, v) = self.data();
+        let (stride_y, stride_u, stride_v) = self.strides();
+        yuv_helper::i420_to_nv12(
+            y,
+            stride_y,
+            u,
+            stride_u,
+            v,
+            stride_v,
+            luma,
+            stride(0)?,
+            chroma,
+            stride(1)?,
+            to_i32(self.width)?,
+            to_i32(self.height)?,
+        );
+        Ok(output)
     }
+}
+
+#[cfg(target_os = "linux")]
+fn copy_i420(
+    source: (&[u8], &[u8], &[u8]),
+    source_strides: (u32, u32, u32),
+    strides: (u32, u32, u32),
+    destination: (&mut [u8], &mut [u8], &mut [u8]),
+    (width, height): (u32, u32),
+) {
+    let (half_width, half_height) = (width.div_ceil(2), height.div_ceil(2));
+    let ((y, u, v), (to_y, to_u, to_v)) = (source, destination);
+    copy_rows(y, source_strides.0, to_y, strides.0, width, height);
+    copy_rows(
+        u,
+        source_strides.1,
+        to_u,
+        strides.1,
+        half_width,
+        half_height,
+    );
+    copy_rows(
+        v,
+        source_strides.2,
+        to_v,
+        strides.2,
+        half_width,
+        half_height,
+    );
 }
 
 #[cfg(target_os = "linux")]
 impl AsMut<[u8]> for OwnedI420 {
     fn as_mut(&mut self) -> &mut [u8] {
-        &mut self.planes
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl Drop for OwnedI420 {
-    fn drop(&mut self) {
-        if self.planes.is_empty() {
-            return;
-        }
-        if let Ok(mut freelist) = I420_FREELIST.lock() {
-            freelist.recycle(std::mem::take(&mut self.planes), self.pool_generation);
-        }
+        self.planes.as_mut()
     }
 }
 
@@ -277,8 +324,11 @@ pub(crate) type SampleBuffer = I420Buffer;
 
 pub(crate) type PreviewOutput = Arc<dyn Fn(Vec<u8>, i64) + Send + Sync>;
 
-const PREVIEW_FALLBACK_FPS: u32 = 30;
-const PREVIEW_MAX_FPS: u32 = 60;
+const MAX_FPS: u32 = 60;
+const IDLE_FPS: u32 = 30;
+/// Every preview frame is scaled on the CPU and redraws the window, so 60 fps would cost the
+/// presenter more than the stream itself.
+const PREVIEW_MAX_FPS: u32 = 30;
 const PACER_CAPACITY: usize = 4;
 #[cfg(not(target_os = "linux"))]
 const PUBLICATION_RETENTION_CAPACITY: usize = 16;
@@ -1003,9 +1053,9 @@ fn run_delivery(state: &State) {
     while !state.stop.load(Ordering::Relaxed) {
         let seen = state.clock.wakes();
         let binding = state.binding();
-        let fps = binding.target().map_or(PREVIEW_FALLBACK_FPS, |target| {
-            target.fps.clamp(1, PREVIEW_MAX_FPS)
-        });
+        let fps = binding
+            .target()
+            .map_or(IDLE_FPS, |target| target.fps.clamp(1, MAX_FPS));
         let interval = frame_interval(fps);
         let now = state.clock.now();
         let due = match last_sent {
@@ -1108,27 +1158,45 @@ fn copy_history(
     };
     let chroma_width = frame.width.div_ceil(2);
     let chroma_height = frame.height.div_ceil(2);
-    copy_active_rows(packed_y, frame.width, y, strides.0, frame.height);
-    copy_active_rows(packed_u, chroma_width, u, strides.1, chroma_height);
-    copy_active_rows(packed_v, chroma_width, v, strides.2, chroma_height);
+    let width = frame.width;
+    copy_rows(packed_y, width, y, strides.0, width, frame.height);
+    copy_rows(
+        packed_u,
+        chroma_width,
+        u,
+        strides.1,
+        chroma_width,
+        chroma_height,
+    );
+    copy_rows(
+        packed_v,
+        chroma_width,
+        v,
+        strides.2,
+        chroma_width,
+        chroma_height,
+    );
 }
 
-fn copy_active_rows(
-    packed: &[u8],
-    row_width: u32,
+fn copy_rows(
+    source: &[u8],
+    source_stride: u32,
     destination: &mut [u8],
     destination_stride: u32,
+    row_width: u32,
     rows: u32,
 ) {
     let row_width = row_width as usize;
-    let destination_stride = destination_stride as usize;
-    for (source_row, destination_row) in packed
-        .chunks(row_width)
-        .zip(destination.chunks_mut(destination_stride))
+    for (source_row, destination_row) in source
+        .chunks(source_stride as usize)
+        .zip(destination.chunks_mut(destination_stride as usize))
         .take(rows as usize)
     {
-        if let Some(active) = destination_row.get_mut(..row_width) {
-            active.copy_from_slice(source_row);
+        if let (Some(active), Some(target)) = (
+            source_row.get(..row_width),
+            destination_row.get_mut(..row_width),
+        ) {
+            target.copy_from_slice(active);
         }
     }
 }
@@ -1227,12 +1295,9 @@ fn run_preview(state: &State) {
         let now = state.clock.now();
         if now >= next {
             emit_preview(state, &mut buffers, &mut generation);
-            let fps = state
-                .binding()
-                .target()
-                .map_or(PREVIEW_FALLBACK_FPS, |target| {
-                    target.fps.clamp(1, PREVIEW_MAX_FPS)
-                });
+            let fps = state.binding().target().map_or(PREVIEW_MAX_FPS, |target| {
+                target.fps.clamp(1, PREVIEW_MAX_FPS)
+            });
             next = now + frame_interval(fps);
         }
         let seen = state.clock.wakes();

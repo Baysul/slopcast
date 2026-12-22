@@ -94,6 +94,17 @@ const findReplayMimeType = (stream: MediaStream): string | null => {
   return null;
 };
 
+// Codecs that can be stored as received, in a container MediaSource can play.
+const KEEPABLE_VIDEO = /^video\/(?:vp8|vp9|av1)$/iu;
+// Re-encoding a track after storing it as received can stall live playback in Chromium.
+const keptTracks = new WeakSet<MediaStreamTrack>();
+
+// The type of an unmodified recording as MediaSource spells it, or null if it can't be replayed.
+const replayableMimeType = (recordedType: string): string | null => {
+  const mimeType = recordedType.replace(/\bav01\b(?!\.)/u, 'av01.0.13M.08');
+  return mimeType.startsWith('video/webm') && MediaSource.isTypeSupported(mimeType) ? mimeType : null;
+};
+
 const replaySupportFailure = (stream: MediaStream): string | null => {
   if (!('MediaRecorder' in window)) {
     return 'MediaRecorder is unavailable';
@@ -197,6 +208,7 @@ const createInitialSnapshot = (windowSeconds: number): ViewerReplaySnapshot => (
 export class ViewerReplay {
   private snapshot: ViewerReplaySnapshot;
   private stream: MediaStream | null = null;
+  private videoMimeType: string | null = null;
   private recorder: MediaRecorder | null = null;
   private mediaBuffer: ReplayMediaBuffer | null = null;
   private thumbnailEpoch = 0;
@@ -231,8 +243,9 @@ export class ViewerReplay {
     return this.snapshot;
   }
 
-  async startShare(stream: MediaStream): Promise<void> {
+  async startShare(stream: MediaStream, videoMimeType: string | null): Promise<void> {
     const generation = ++this.generation;
+    this.videoMimeType = videoMimeType;
     this.stream = stream;
     this.states.delete('ending');
     this.update({
@@ -442,14 +455,55 @@ export class ViewerReplay {
       return;
     }
 
+    discardLegacyReplays();
+    this.resetThumbnailCapture();
+
+    const [track] = stream.getVideoTracks();
+    if (this.videoMimeType === null || !KEEPABLE_VIDEO.test(this.videoMimeType)) {
+      if (track && keptTracks.has(track)) {
+        this.markUnavailable('The stream changed video format. Reload the page to use replay again.');
+        return;
+      }
+      this.startReencoding(stream);
+      return;
+    }
+
+    // Asked for no type, Chromium keeps the received video as it is. Re-encoding it takes most of a
+    // CPU core. The exact type is only known once recording starts.
+    if (track) {
+      keptTracks.add(track);
+    }
+    const recorder = this.startRecorder(stream);
+    recorder?.addEventListener(
+      'start',
+      () => {
+        if (this.recorder !== recorder) {
+          return;
+        }
+        const mimeType = replayableMimeType(recorder.mimeType);
+        if (mimeType === null) {
+          this.stopRecording();
+          this.startReencoding(stream);
+          return;
+        }
+        this.openMediaBuffer(mimeType);
+      },
+      { once: true },
+    );
+  }
+
+  private startReencoding(stream: MediaStream): void {
     const mimeType = findReplayMimeType(stream);
     if (mimeType === null || mimeType === '') {
       this.markUnavailable('No recording format is supported by both MediaRecorder and MediaSource');
       return;
     }
 
-    discardLegacyReplays();
-    this.resetThumbnailCapture();
+    this.openMediaBuffer(mimeType);
+    this.startRecorder(stream, { mimeType });
+  }
+
+  private openMediaBuffer(mimeType: string): void {
     this.mediaBuffer = new ReplayMediaBuffer({
       mimeType,
       onFailure: this.handleMediaBufferFailure,
@@ -458,19 +512,23 @@ export class ViewerReplay {
       video: this.replayVideo,
       windowSeconds: this.snapshot.effectiveWindowSeconds,
     });
+  }
 
+  private startRecorder(stream: MediaStream, options?: MediaRecorderOptions): MediaRecorder | null {
     try {
-      this.recorder = new MediaRecorder(stream, { mimeType });
+      const recorder = new MediaRecorder(stream, options);
+      recorder.addEventListener('dataavailable', this.handleRecordedData);
+      recorder.addEventListener('error', this.handleRecorderError);
+      recorder.addEventListener('stop', this.handleRecorderStop);
+      recorder.start(RECORDING_CHUNK_MS);
+      this.recorder = recorder;
+      return recorder;
     } catch (error) {
       this.markUnavailable(
         `MediaRecorder initialization failed: ${error instanceof Error ? error.message : String(error)}`,
       );
-      return;
+      return null;
     }
-    this.recorder.addEventListener('dataavailable', this.handleRecordedData);
-    this.recorder.addEventListener('error', this.handleRecorderError);
-    this.recorder.addEventListener('stop', this.handleRecorderStop);
-    this.recorder.start(RECORDING_CHUNK_MS);
   }
 
   private readonly handleRecordedData = (event: BlobEvent): void => {

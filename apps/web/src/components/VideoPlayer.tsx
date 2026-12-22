@@ -34,6 +34,7 @@ interface VideoPlayerProps {
   onResync?: () => void;
   fullBleed?: boolean;
   getStatsFn?: () => Promise<RTCStatsReport | null>;
+  getVideoMimeType?: (stream: MediaStream) => string | null;
   decoderStalled?: boolean;
   stalledCodec?: string | null;
   isFullscreen?: boolean;
@@ -1229,6 +1230,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   onResync,
   fullBleed = false,
   getStatsFn,
+  getVideoMimeType,
   decoderStalled = false,
   stalledCodec,
   isFullscreen: propIsFullscreen,
@@ -1240,7 +1242,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const replayVideoRef = useRef<HTMLVideoElement | null>(null);
   const isFullscreen = propIsFullscreen ?? false;
   const [isTelemetryVisible, setIsTelemetryVisible] = useState(readTelemetryVisibility);
-  const replay = useViewerReplay({ isLive, liveVideoRef, mediaStream, replayVideoRef });
+  const replay = useViewerReplay({ getVideoMimeType, isLive, liveVideoRef, mediaStream, replayVideoRef });
   const {
     containerRef,
     isPlaying,
