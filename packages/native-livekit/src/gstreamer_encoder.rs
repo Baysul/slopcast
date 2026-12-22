@@ -246,8 +246,9 @@ fn stat_u64(element: &gst::Element, name: &str) -> Option<u64> {
     element.property_value(name).get::<u64>().ok()
 }
 
+/// The queue levels are 64-bit properties; reading them as `u32` always fails.
 fn stat_u32(element: &gst::Element, name: &str) -> Option<u32> {
-    element.property_value(name).get::<u32>().ok()
+    stat_u64(element, name).and_then(|value| u32::try_from(value).ok())
 }
 
 fn running_time_ns(appsrc: &gst_app::AppSrc) -> Result<u64, String> {
