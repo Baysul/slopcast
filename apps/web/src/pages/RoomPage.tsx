@@ -177,6 +177,20 @@ const firstVideoReceiver = (room: Room): RTCRtpReceiver | undefined => {
   return undefined;
 };
 
+const streamVideoMimeType = (room: Room, stream: MediaStream): string | null => {
+  const [track] = stream.getVideoTracks();
+  let mimeType: string | null = null;
+  for (const participant of room.remoteParticipants.values()) {
+    for (const publication of participant.videoTrackPublications.values()) {
+      // A republish can reuse the track object, so the newest publication wins.
+      if (track && publication.track?.mediaStreamTrack === track) {
+        mimeType = publication.mimeType ?? null;
+      }
+    }
+  }
+  return mimeType;
+};
+
 interface VideoStatSnapshot {
   packetsReceived: number;
   framesReceived: number;
@@ -931,6 +945,11 @@ export const RoomPage: React.FC = () => {
     }
   }, []);
 
+  const getVideoMimeType = useCallback(
+    (stream: MediaStream): string | null => (roomRef.current ? streamVideoMimeType(roomRef.current, stream) : null),
+    [],
+  );
+
   useEffect(() => {
     if (!diagnosticEnabled()) {
       return undefined;
@@ -982,6 +1001,7 @@ export const RoomPage: React.FC = () => {
           onResync={handleResync}
           fullBleed
           getStatsFn={getStatsFn}
+          getVideoMimeType={getVideoMimeType}
           decoderStalled={isDecoderStalled}
           stalledCodec={stalledCodecName}
           isFullscreen={isFullscreen}

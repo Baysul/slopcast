@@ -238,20 +238,20 @@ export class ReplayMediaBuffer {
 
   private retryAfterStoragePressure(operation: AppendOperation): boolean {
     const { sourceBuffer } = this;
-    const nextWindowSeconds = this.onStoragePressure();
-    if (!sourceBuffer || nextWindowSeconds === null) {
-      return false;
-    }
-
-    const range = readBufferedRange(sourceBuffer);
+    const range = sourceBuffer ? readBufferedRange(sourceBuffer) : null;
     if (!range) {
       return false;
     }
 
-    const cutoff = range.end - nextWindowSeconds;
-    if (cutoff <= range.start) {
+    // Storage can run out long before the window is full, so shrink it until something can go.
+    let nextWindowSeconds = this.onStoragePressure();
+    while (nextWindowSeconds !== null && range.end - nextWindowSeconds <= range.start) {
+      nextWindowSeconds = this.onStoragePressure();
+    }
+    if (nextWindowSeconds === null) {
       return false;
     }
+    const cutoff = range.end - nextWindowSeconds;
 
     this.windowSeconds = nextWindowSeconds;
     this.activeOperation = null;
